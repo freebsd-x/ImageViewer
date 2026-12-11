@@ -1,7 +1,7 @@
 // ImageViewer.xapp — Image viewer for FreeBSD-X
 //
 // Features:
-//   • Pinch-to-zoom (GestureDetectorWidget) and pan with bounds clamping
+//   • Pinch or wheel to zoom, drag to pan (GestureDetectorWidget)
 //   • Keyboard: Left/Right arrows = prev/next, +/- = zoom, Space = slideshow toggle
 //   • Slideshow mode: auto-advance on configurable interval (default 4 s)
 //   • Folder browsing: a file passed at launch brings its folder's images with it;
@@ -273,15 +273,109 @@ static ExifInfo parseExif(const std::string& path, const std::string& bytes) {
 
 } // anonymous namespace
 
+// ── The picture ───────────────────────────────────────────────────────────────
+
+// What's shown, and how: fitted to the view, scaled, and moved.
+struct Picture {
+    std::vector<uint8_t> pixels;
+    uint32_t w = 0, h = 0, id = 0;
+    float scale = 1.0f, pan_x = 0.0f, pan_y = 0.0f;
+    float view_w = 0.0f, view_h = 0.0f;   // the view's size, when it was last drawn
+
+    [[nodiscard]] float shownW() const { return w && h ? static_cast<float>(w) * fit() * scale : 0.0f; }
+    [[nodiscard]] float shownH() const { return w && h ? static_cast<float>(h) * fit() * scale : 0.0f; }
+    void pan(float dx, float dy) {
+        pan_x += dx;
+        pan_y += dy;
+        keep();
+    }
+    // Scaled, what's at (x, y) of the view staying there.
+    void zoom(float by, float x, float y) {
+        const float to = std::clamp(scale * by, 0.1f, 8.0f);
+        const float r = to / scale, cx = x - view_w / 2, cy = y - view_h / 2;
+        pan_x = cx - (cx - pan_x) * r;
+        pan_y = cy - (cy - pan_y) * r;
+        scale = to;
+        keep();
+    }
+    // No further than its edges.
+    void keep() {
+        const float mx = std::max(0.0f, (shownW() - view_w) / 2), my = std::max(0.0f, (shownH() - view_h) / 2);
+        pan_x = std::clamp(pan_x, -mx, mx);
+        pan_y = std::clamp(pan_y, -my, my);
+    }
+
+private:
+    [[nodiscard]] float fit() const { return std::min(view_w / static_cast<float>(w), view_h / static_cast<float>(h)); }
+};
+
+class RenderPicture : public RenderNode {
+public:
+    explicit RenderPicture(std::shared_ptr<Picture> p) : p_(std::move(p)) { setKeepColors(true); }
+    [[nodiscard]] Size performLayout(const Constraints& c) noexcept override { return {c.max_width_, c.max_height_}; }
+    void paintSelf(fbx::xrender::DisplayList& dl, Offset at) noexcept override {
+        p_->view_w = size_.width_;
+        p_->view_h = size_.height_;
+        p_->keep();   // (the window may have been resized)
+        const float w = p_->shownW(), h = p_->shownH();
+        if (w <= 0 || h <= 0 || p_->pixels.empty()) return;
+        // The part of it in the view.
+        const float x = (size_.width_ - w) / 2 + p_->pan_x, y = (size_.height_ - h) / 2 + p_->pan_y;
+        const float x0 = std::max(0.0f, x), y0 = std::max(0.0f, y);
+        const float x1 = std::min(size_.width_, x + w), y1 = std::min(size_.height_, y + h);
+        if (x1 <= x0 || y1 <= y0) return;
+        fbx::shared::ImageData d{};
+        d.x_ = at.x_ + x0;
+        d.y_ = at.y_ + y0;
+        d.width_ = x1 - x0;
+        d.height_ = y1 - y0;
+        d.texture_id_ = p_->id;
+        d.pixel_ptr_ = p_->pixels.data();
+        d.pixel_width_ = p_->w;
+        d.pixel_height_ = p_->h;
+        d.uv_x0_ = (x0 - x) / w;
+        d.uv_y0_ = (y0 - y) / h;
+        d.uv_x1_ = (x1 - x) / w;
+        d.uv_y1_ = (y1 - y) / h;
+        dl.addCommand(fbx::shared::CommandType::DrawImage, {reinterpret_cast<const uint8_t*>(&d), sizeof(d)});
+    }
+
+private:
+    std::shared_ptr<Picture> p_;
+};
+
+class PictureElement : public Element {
+public:
+    PictureElement(std::shared_ptr<Widget> w, std::shared_ptr<Picture> p) {
+        widget_ = std::move(w);
+        renderNode_ = std::make_shared<RenderPicture>(std::move(p));
+    }
+    void mount(std::shared_ptr<Element> parent) noexcept override {
+        parent_ = parent;
+        renderNode_->setOwnerElement(shared_from_this());
+    }
+    void update(std::shared_ptr<Widget> w) noexcept override { widget_ = std::move(w); }
+    void unmount() noexcept override { parent_.reset(); }
+};
+
+class PictureWidget : public Widget {
+public:
+    explicit PictureWidget(std::shared_ptr<Picture> p) : p_(std::move(p)) {}
+    [[nodiscard]] std::shared_ptr<Element> createElement() noexcept override {
+        return std::make_shared<PictureElement>(shared_from_this(), p_);
+    }
+
+private:
+    std::shared_ptr<Picture> p_;
+};
+
 // ── App ───────────────────────────────────────────────────────────────────────
 
 int main(int argc, char** argv) {
     // ── Viewer state ──────────────────────────────────────────────────────────
     static std::vector<std::string> files;    // directory image list
     static int   file_idx      = 0;
-    static float scale_        = 1.0f;
-    static float pan_x_        = 0.0f;
-    static float pan_y_        = 0.0f;
+    static auto  picture       = std::make_shared<Picture>();
     static bool  info_open_    = false;
     static bool  slideshow_    = false;
     static std::atomic<bool> ss_running_{false};
@@ -294,6 +388,7 @@ int main(int argc, char** argv) {
     static std::shared_ptr<TextWidget> zoom_lbl;
     static std::shared_ptr<TextWidget> slideshow_lbl;
     static std::shared_ptr<FlexRow>    body_row;
+    static std::shared_ptr<Widget>     viewer;      // the picture, dragged and zoomed
 
     // Forward declarations
     static std::function<void(int)>   open_index;
@@ -309,13 +404,13 @@ int main(int argc, char** argv) {
 
     static std::string loaded_path;     // what the fields below hold
     static std::string loaded_bytes;
-    static std::vector<uint8_t> loaded_pixels;
-    static uint32_t loaded_w = 0, loaded_h = 0;
     static std::string load_error;
 
     static auto load_image = [](const std::string& path) {
         loaded_path = path;
-        loaded_pixels.clear();
+        picture->pixels.clear();
+        retireImageId(picture->id);
+        picture->id = nextImageId();
         loaded_bytes.clear();
         load_error.clear();
 
@@ -333,12 +428,12 @@ int main(int argc, char** argv) {
         if (lower.ends_with(".svg")) {
             auto svg = fbx::xrender::SvgEngine::decode(loaded_bytes, 1024, 768);
             if (!svg) { load_error = "the SVG couldn't be drawn"; return; }
-            loaded_pixels = std::move(svg->pixels_);
-            loaded_w = svg->width_;
-            loaded_h = svg->height_;
+            picture->pixels = std::move(svg->pixels_);
+            picture->w = svg->width_;
+            picture->h = svg->height_;
             return;
         }
-        (void)decodeImageFd(fd, basename(path), loaded_pixels, loaded_w, loaded_h, load_error);
+        (void)decodeImageFd(fd, basename(path), picture->pixels, picture->w, picture->h, load_error);
     };
 
     // Show the file `index` of `found`, giving up what was shown before.
@@ -417,12 +512,10 @@ int main(int argc, char** argv) {
         file_idx = idx;
 
         // Reset zoom & pan
-        scale_ = 1.0f;
-        pan_x_ = 0.0f;
-        pan_y_ = 0.0f;
+        picture->scale = 1.0f;
+        picture->pan_x = picture->pan_y = 0.0f;
 
         const std::string path = files[file_idx];
-        // Zooming and panning come back here; only a different file is read.
         if (path != loaded_path) load_image(path);
 
         if (filename_lbl) filename_lbl->setText(basename(path));
@@ -434,7 +527,9 @@ int main(int argc, char** argv) {
         // Rebuild image display
         if (img_area) {
             img_area->clearChildren();
-            if (loaded_pixels.empty()) {
+            const bool shown = !picture->pixels.empty();
+            img_area->setCrossAxisAlignment(shown ? CrossAxisAlignment::Stretch : CrossAxisAlignment::Center);
+            if (!shown) {
                 auto msg = std::make_shared<TextWidget>(
                     "Can't show " + basename(path) + ": " + load_error, 14.0f);
                 msg->setColor(Color{0.95f, 0.60f, 0.55f, 1.0f});
@@ -443,46 +538,33 @@ int main(int argc, char** argv) {
                 return;
             }
 
-            // Display image at 800×600 base, scaled
-            constexpr float kBaseW = 800.0f, kBaseH = 600.0f;
-            float disp_w = kBaseW * scale_;
-            float disp_h = kBaseH * scale_;
-
-            auto img = std::make_shared<ImageWidget>(loaded_pixels, loaded_w, loaded_h);
-            img->setFitMode(ImageFitMode::Contain);
-            img->setFixedSize(disp_w, disp_h);
-            img->setMargin(pan_y_ < 0 ? -pan_y_ : 0.0f,
-                           pan_x_ < 0 ? -pan_x_ : 0.0f,
-                           pan_y_ > 0 ? pan_y_  : 0.0f,
-                           pan_x_ > 0 ? pan_x_  : 0.0f);
-
-            auto gesture = std::make_shared<GestureDetectorWidget>(
-                img,
-                // onTap — do nothing (could toggle info)
-                nullptr,
-                // onPan
-                [](float dx, float dy) {
-                    constexpr float kMaxPan = 400.0f;
-                    pan_x_ = std::clamp(pan_x_ + dx, -kMaxPan, kMaxPan);
-                    pan_y_ = std::clamp(pan_y_ + dy, -kMaxPan, kMaxPan);
-                    // Rebuild view with new pan
-                    open_index(file_idx);
-                },
-                // onPinch
-                [](float ds, float /*cx*/, float /*cy*/) {
-                    scale_ = std::clamp(scale_ * ds, 0.1f, 8.0f);
-                    if (zoom_lbl)
-                        zoom_lbl->setText(std::to_string(
-                            static_cast<int>(scale_ * 100)) + "%");
-                    open_index(file_idx);
-                });
-            gesture->setFlexGrow(1.0f);
-
-            img_area->addChild(gesture);
+            img_area->addChild(viewer);
         }
 
         if (info_open_) rebuild_info();
     };
+
+    // Zoom, about a point of the view or its middle.
+    static auto zoom = [](float by, float x, float y) {
+        picture->zoom(by, x, y);
+        if (zoom_lbl) zoom_lbl->setText(std::to_string(static_cast<int>(std::lround(picture->scale * 100))) + "%");
+        XApplication::requestFrame();
+    };
+    static auto zoom_middle = [](float by) { zoom(by, picture->view_w / 2, picture->view_h / 2); };
+
+    viewer = std::make_shared<GestureDetectorWidget>(
+        std::make_shared<PictureWidget>(picture),
+        nullptr,
+        [](float dx, float dy) {
+            picture->pan(dx, dy);
+            XApplication::requestFrame();
+        },
+        [](float by, float dx, float dy) {
+            picture->pan(dx, dy);
+            zoom_middle(by);
+        },
+        [](float amount, float x, float y) { zoom(std::exp(std::clamp(-amount, -15.0f, 15.0f) * 0.015f), x, y); });
+    viewer->setFlexGrow(1.0f);
 
     // ── Slideshow ─────────────────────────────────────────────────────────────
     start_slideshow = []() {
@@ -492,8 +574,9 @@ int main(int argc, char** argv) {
         std::thread([]() {
             while (ss_running_.load()) {
                 std::this_thread::sleep_for(std::chrono::seconds(4));
+                // (On the UI thread: the widgets are its.)
                 if (ss_running_.load())
-                    open_index(file_idx + 1);
+                    XApplication::post([] { if (slideshow_) open_index(file_idx + 1); });
             }
         }).detach();
     };
@@ -527,32 +610,19 @@ int main(int argc, char** argv) {
 
     auto zoom_in_btn = std::make_shared<ButtonWidget>(
         std::make_shared<TextWidget>(" + ", 14.0f),
-        []() {
-            scale_ = std::clamp(scale_ * 1.25f, 0.1f, 8.0f);
-            if (zoom_lbl)
-                zoom_lbl->setText(std::to_string(
-                    static_cast<int>(scale_ * 100)) + "%");
-            open_index(file_idx);
-        });
+        []() { zoom_middle(1.25f); });
     zoom_in_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
 
     auto zoom_out_btn = std::make_shared<ButtonWidget>(
         std::make_shared<TextWidget>(" − ", 14.0f),
-        []() {
-            scale_ = std::clamp(scale_ / 1.25f, 0.1f, 8.0f);
-            if (zoom_lbl)
-                zoom_lbl->setText(std::to_string(
-                    static_cast<int>(scale_ * 100)) + "%");
-            open_index(file_idx);
-        });
+        []() { zoom_middle(1.0f / 1.25f); });
     zoom_out_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
 
     auto zoom_reset_btn = std::make_shared<ButtonWidget>(
         std::make_shared<TextWidget>(" 1:1 ", 12.0f),
         []() {
-            scale_ = 1.0f; pan_x_ = 0.0f; pan_y_ = 0.0f;
-            if (zoom_lbl) zoom_lbl->setText("100%");
-            open_index(file_idx);
+            picture->pan_x = picture->pan_y = 0.0f;
+            zoom_middle(1.0f / picture->scale);
         });
     zoom_reset_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
 
@@ -568,8 +638,9 @@ int main(int argc, char** argv) {
         std::make_shared<TextWidget>(" ℹ ", 14.0f),
         []() {
             info_open_ = !info_open_;
-            if (info_col)
-                info_col->setFixedSize(info_open_ ? 200.0f : 0.0f, 0.0f);
+            body_row->clearChildren();
+            body_row->addChild(img_area);
+            if (info_open_) body_row->addChild(info_col);
             if (info_open_) rebuild_info();
         });
     info_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
@@ -606,7 +677,6 @@ int main(int argc, char** argv) {
     toolbar->setGap(0.0f);
     toolbar->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
     toolbar->setFixedSize(0.0f, 44.0f);
-    toolbar->setFlexGrow(1.0f);
 
     // ── Image area ────────────────────────────────────────────────────────────
     img_area = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
@@ -622,17 +692,17 @@ int main(int argc, char** argv) {
 
     // ── EXIF sidebar ──────────────────────────────────────────────────────────
     info_col = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    info_col->setFixedSize(0.0f, 0.0f); // hidden initially
+    info_col->setFixedSize(200.0f, 0.0f);
     info_col->setBackgroundColor(Color{0.12f, 0.12f, 0.15f, 1.0f});
     info_col->setPadding(8.0f);
     info_col->setGap(4.0f);
 
     // ── Body row ──────────────────────────────────────────────────────────────
     body_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        img_area,
-        info_col,
+        img_area,   // (and info_col, when asked for)
     });
     body_row->setGap(0.0f);
+    body_row->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     body_row->setFlexGrow(1.0f);
 
     // ── Root ──────────────────────────────────────────────────────────────────
@@ -642,6 +712,7 @@ int main(int argc, char** argv) {
         body_row,
     });
     root->setGap(0.0f);
+    root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // fills the window
     root->setBackgroundColor(Color{0.08f, 0.08f, 0.09f, 1.0f});
 
     // ── Pre-load from command line ────────────────────────────────────────────
