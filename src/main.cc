@@ -645,6 +645,14 @@ int main(int argc, char** argv) {
         });
     info_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
 
+    // Their symbols say nothing to a screen reader: these are its names.
+    prev_btn->setAccessibilityLabel("Previous image");
+    next_btn->setAccessibilityLabel("Next image");
+    zoom_in_btn->setAccessibilityLabel("Zoom in");
+    zoom_out_btn->setAccessibilityLabel("Zoom out");
+    zoom_reset_btn->setAccessibilityLabel("Actual size");
+    info_btn->setAccessibilityLabel("Image info");
+
     auto open_btn = std::make_shared<ButtonWidget>(
         std::make_shared<TextWidget>(" Open… ", 12.0f), []() { pick_image(""); });
     open_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
