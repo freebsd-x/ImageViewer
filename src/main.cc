@@ -755,8 +755,8 @@ int main(int argc, char** argv) {
             reg_mime("image/gif");
             reg_mime("image/webp");
 
-            // A drop carries a path this sandbox can't open: ask for it through
-            // the picker, starting in its folder.
+            // A file dragged out of Files comes open. From elsewhere it's a path this
+            // sandbox can't open: ask through the picker, starting in its folder.
             XApplication::setOnDrop("text/uri-list",
                 [](float, float, const std::string& data) {
                     std::string path = data;
@@ -764,7 +764,11 @@ int main(int argc, char** argv) {
                            (path.back() == '\n' || path.back() == '\r'))
                         path.pop_back();
                     if (path.starts_with("file://")) path = path.substr(7);
-                    if (!path.empty() && isImageFile(path))
+                    if (path.empty() || !isImageFile(path)) return;
+                    if (auto fd = XApplication::takeDroppedFile()) {
+                        picked_fd = std::move(fd);
+                        show_files({path}, path);
+                    } else
                         pick_image(fs::path(path).parent_path().string());
                 });
 
