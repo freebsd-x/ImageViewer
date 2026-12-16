@@ -1,818 +1,900 @@
-// ImageViewer.xapp — Image viewer for FreeBSD-X
+// ImageViewer.xapp — pictures.
 //
-// Features:
-//   • Pinch or wheel to zoom, drag to pan (GestureDetectorWidget)
-//   • Keyboard: Left/Right arrows = prev/next, +/- = zoom, Space = slideshow toggle
-//   • Slideshow mode: auto-advance on configurable interval (default 4 s)
-//   • Folder browsing: a file passed at launch brings its folder's images with it;
-//     one picked later is shown alone, since the sandbox gets only that file
-//   • Collapsible EXIF/metadata sidebar (Make, Model, DateTime, dimensions, file size)
-//   • EXIF parsed inline from JPEG APP1 and PNG IHDR/tEXt chunks — no extra deps
-//   • MIME handler for image/jpeg, image/png, image/gif, image/webp, image/*
-//   • Opens via argv[1], the Open button, or a drop (which asks through the picker)
-//   • Decodes through FFmpeg from a descriptor: no path is opened after start-up
+// Opens what the user picks, drops on it or opens from Files, and the others of its folder
+// once the user has chosen the folder their pictures are in. Moving ones move. Turned,
+// cropped, resized and lightened, with a way back; saved as a new file, or in the place of
+// the old one after asking. Reading and writing are on a thread of their own (loader.h).
 
-#include "xkit/widget.h"
-#include "xkit/application.h"
-#include "xkit/xbus_client.h"
-#include "xkit/file_dialog.h"
-#include "xkit/media_file.h"
-#include "xkit/print.h"
-#include "xrender/svg_engine.h"
+#include "details.h"
+#include "edit.h"
+#include "loader.h"
+#include "save.h"
+#include "view.h"
+
 #include "shared/protocol.h"
+#include "xkit/app_settings.h"
+#include "xkit/application.h"
+#include "xkit/dialog.h"
+#include "xkit/file_dialog.h"
+#include "xkit/folder_walk.h"
+#include "xkit/media_file.h"
+#include "xkit/media_folder.h"
+#include "xkit/natural_order.h"
+#include "xkit/overlay.h"
+#include "xkit/print.h"
+#include "xkit/widget.h"
+#include "xkit/xbus_client.h"
+#include "xrender/svg_engine.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <format>
 #include <memory>
 #include <string>
-#include <vector>
-#include <cstring>
-#include <cstdlib>
-#include <cstdint>
-#include <cstdio>
-#include <cmath>
-#include <algorithm>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
-#include <thread>
-#include <atomic>
-#include <mutex>
-#include <chrono>
-#include <fcntl.h>
-#include <unistd.h>
 #include <sys/capsicum.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
 
-namespace fs = std::filesystem;
 using namespace fbx::xkit;
 using namespace fbx::shared;
-
-// ── Image extensions ──────────────────────────────────────────────────────────
-
-static bool isImageFile(const std::string& p) {
-    static const char* exts[] = {
-        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
-        ".tiff", ".tif", ".avif", ".svg", nullptr
-    };
-    std::string lower = p;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    for (int i = 0; exts[i]; ++i)
-        if (lower.ends_with(exts[i])) return true;
-    return false;
-}
-
-static std::string basename(const std::string& path) {
-    auto p = path.rfind('/');
-    return (p == std::string::npos) ? path : path.substr(p + 1);
-}
-
-// ── File size helper ──────────────────────────────────────────────────────────
-
-static std::string fileSizeStr(size_t bytes) {
-    double sz = static_cast<double>(bytes);
-    if (sz < 1024)        return std::to_string(static_cast<int>(sz)) + " B";
-    if (sz < 1024*1024)   return std::to_string(static_cast<int>(sz/1024)) + " KB";
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.1f MB", sz / (1024.0*1024.0));
-    return buf;
-}
-
-// ── Inline EXIF / metadata parser ────────────────────────────────────────────
-
-struct ExifInfo {
-    uint32_t    width{0};
-    uint32_t    height{0};
-    std::string make;
-    std::string model;
-    std::string date_time;
-    std::string exposure_time;
-    std::string f_number;
-    std::string iso;
-};
+using Clock = std::chrono::steady_clock;
+using fbx::xserver::UniqueFd;
+using Kind = picture::Step::Kind;
 
 namespace {
 
-// Read u16/u32 respecting byte order (ii=little-endian, mm=big-endian)
-static uint16_t readU16(const uint8_t* p, bool le) {
-    return le ? (uint16_t)(p[0] | (p[1] << 8))
-              : (uint16_t)((p[0] << 8) | p[1]);
-}
-static uint32_t readU32(const uint8_t* p, bool le) {
-    return le ? ((uint32_t)p[0] | ((uint32_t)p[1]<<8) |
-                 ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24))
-              : ((uint32_t)p[0]<<24 | (uint32_t)p[1]<<16 |
-                 (uint32_t)p[2]<<8  | (uint32_t)p[3]);
-}
+constexpr float kBarH = 44, kPanelW = 264;
+constexpr Color kBar{0.14f, 0.14f, 0.15f, 1.0f}, kPanel{0.13f, 0.13f, 0.14f, 1.0f}, kDim{0.7f, 0.7f, 0.7f, 1.0f}, kBright{0.95f, 0.95f, 0.95f, 1.0f};
 
-// Read a null-terminated ASCII string from TIFF IFD value (type=2)
-static std::string tiffString(const uint8_t* base, uint32_t count,
-                               uint32_t value_offset_raw, bool le,
-                               size_t data_len) {
-    if (count <= 4) {
-        // value fits inline in the 4-byte value field
-        std::string s;
-        s.assign(reinterpret_cast<const char*>(&value_offset_raw),
-                 std::min((size_t)(count - 1), (size_t)4));
-        return s;
-    }
-    uint32_t off = le
-        ? value_offset_raw
-        : __builtin_bswap32(value_offset_raw);
-    if (off + count > data_len) return {};
-    std::string s(reinterpret_cast<const char*>(base + off),
-                  count > 1 ? count - 1 : 0);
+std::string nameOf(const std::string& path) { return path.substr(path.rfind('/') + 1); }
+std::string folderOf(const std::string& path) {
+    const size_t slash = path.rfind('/');
+    return slash == std::string::npos ? std::string{} : path.substr(0, slash);
+}
+std::string lower(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
     return s;
 }
-
-// Parse a TIFF IFD and fill ExifInfo fields; returns ExifIFD sub-offset (or 0)
-static uint32_t parseTiffIfd(const uint8_t* base, uint32_t ifd_off,
-                              bool le, size_t len, ExifInfo& out) {
-    if (ifd_off + 2 > len) return 0;
-    uint16_t nentries = readU16(base + ifd_off, le);
-    ifd_off += 2;
-    uint32_t exif_ifd_off = 0;
-    for (uint16_t i = 0; i < nentries; ++i) {
-        uint32_t entry_off = ifd_off + i * 12;
-        if (entry_off + 12 > len) break;
-        uint16_t tag   = readU16(base + entry_off, le);
-        uint16_t type  = readU16(base + entry_off + 2, le);
-        uint32_t count = readU32(base + entry_off + 4, le);
-        uint32_t raw_val;
-        std::memcpy(&raw_val, base + entry_off + 8, 4);
-        (void)type;
-
-        auto asStr = [&]() {
-            return tiffString(base, count, raw_val, le, len);
-        };
-        auto asU32 = [&]() -> uint32_t {
-            return le ? raw_val : __builtin_bswap32(raw_val);
-        };
-        auto asRational = [&]() -> std::string {
-            uint32_t off = asU32();
-            if (off + 8 > len) return {};
-            uint32_t num = readU32(base + off, le);
-            uint32_t den = readU32(base + off + 4, le);
-            if (den == 0) return {};
-            char buf[32];
-            if (num < den)
-                std::snprintf(buf, sizeof(buf), "1/%u", den / num);
-            else
-                std::snprintf(buf, sizeof(buf), "%.1f", (double)num / den);
-            return buf;
-        };
-
-        switch (tag) {
-        case 0x010F: out.make      = asStr();      break; // Make
-        case 0x0110: out.model     = asStr();      break; // Model
-        case 0x0132: out.date_time = asStr();      break; // DateTime
-        case 0x0100: out.width     = asU32();      break; // ImageWidth
-        case 0x0101: out.height    = asU32();      break; // ImageLength
-        case 0x8769: exif_ifd_off  = asU32();      break; // ExifIFD pointer
-        case 0x829A: out.exposure_time = asRational(); break; // ExposureTime
-        case 0x829D: out.f_number      = asRational(); break; // FNumber
-        case 0x8827: {                                      // ISOSpeedRatings
-            uint32_t off2 = asU32();
-            if (count >= 1 && off2 + 2 <= len)
-                out.iso = std::to_string(readU16(base + off2, le));
-            break;
-        }
-        default: break;
-        }
-    }
-    return exif_ifd_off;
+std::string uriToPath(std::string p) {
+    if (p.starts_with("file://")) p = p.substr(7);
+    while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' ')) p.pop_back();
+    return p;
+}
+bool isPicture(std::string_view name) {
+    const std::string n = lower(std::string(name));
+    for (const char* end : {".jpg", ".jpeg", ".jpe", ".png", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".avif", ".svg"})
+        if (n.ends_with(end)) return true;
+    return false;
+}
+std::string sizeText(size_t bytes) {
+    const auto n = static_cast<double>(bytes);
+    return n < 1024 ? std::format("{} B", bytes) : n < 1024 * 1024 ? std::format("{:.0f} KB", n / 1024) : std::format("{:.1f} MB", n / (1024 * 1024));
 }
 
-// Parse JPEG file: find APP1 for EXIF, SOF0/SOF2 for dimensions
-static ExifInfo parseJpeg(const std::string& bytes) {
-    ExifInfo info;
-    const auto* data = reinterpret_cast<const uint8_t*>(bytes.data());
-    size_t len = bytes.size();
-    if (len < 4 || data[0] != 0xFF || data[1] != 0xD8) return info;
-
-    size_t pos = 2;
-    while (pos + 4 <= len) {
-        if (data[pos] != 0xFF) break;
-        uint8_t  marker = data[pos + 1];
-        uint16_t seg_len = (uint16_t)((data[pos+2] << 8) | data[pos+3]);
-        if (seg_len < 2) break;
-
-        // SOF0, SOF1, SOF2 — image dimensions
-        if ((marker == 0xC0 || marker == 0xC1 || marker == 0xC2) &&
-            pos + 11 <= len) {
-            info.height = (data[pos+5] << 8) | data[pos+6];
-            info.width  = (data[pos+7] << 8) | data[pos+8];
-        }
-
-        // APP1 — EXIF
-        if (marker == 0xE1 && seg_len > 8 &&
-            pos + seg_len <= len &&
-            std::memcmp(&data[pos+4], "Exif\0\0", 6) == 0) {
-            const uint8_t* tiff = &data[pos + 10];
-            size_t tiff_len = seg_len - 8;
-            bool le = (tiff[0] == 'I' && tiff[1] == 'I');
-            uint32_t ifd0_off = readU32(tiff + 4, le);
-            uint32_t exif_off = parseTiffIfd(tiff, ifd0_off, le, tiff_len, info);
-            if (exif_off)
-                parseTiffIfd(tiff, exif_off, le, tiff_len, info);
-        }
-
-        if (marker == 0xD9 || marker == 0xDA) break; // EOI / SOS
-        pos += 2 + seg_len;
-    }
-    return info;
-}
-
-// Parse PNG file: IHDR for dimensions, tEXt/iTXt for metadata
-static ExifInfo parsePng(const std::string& bytes) {
-    ExifInfo info;
-    std::istringstream f(bytes);
-    uint8_t sig[8];
-    f.read(reinterpret_cast<char*>(sig), 8);
-    if (f.gcount() < 8) return info;
-    static const uint8_t kPngSig[8] = {137,80,78,71,13,10,26,10};
-    if (std::memcmp(sig, kPngSig, 8) != 0) return info;
-
-    while (f) {
-        uint8_t hdr[8];
-        f.read(reinterpret_cast<char*>(hdr), 8);
-        if (f.gcount() < 8) break;
-        uint32_t chunk_len = ((uint32_t)hdr[0]<<24)|((uint32_t)hdr[1]<<16)|
-                             ((uint32_t)hdr[2]<<8) | hdr[3];
-        char type[5]{}; std::memcpy(type, hdr+4, 4);
-        if (chunk_len > bytes.size()) break;   // a damaged length, not a real chunk
-        std::vector<uint8_t> chunk(chunk_len);
-        f.read(reinterpret_cast<char*>(chunk.data()), chunk_len);
-        f.ignore(4); // CRC
-
-        if (std::strcmp(type, "IHDR") == 0 && chunk_len >= 8) {
-            info.width  = readU32(chunk.data(),   false);
-            info.height = readU32(chunk.data()+4, false);
-        } else if (std::strcmp(type, "tEXt") == 0) {
-            // "keyword\0text"
-            auto nul = std::find(chunk.begin(), chunk.end(), 0);
-            if (nul != chunk.end()) {
-                std::string key(chunk.begin(), nul);
-                std::string val(nul + 1, chunk.end());
-                if (key == "Author")   info.make  = val;
-                if (key == "Software") info.model = val;
-                if (key == "Creation Time") info.date_time = val;
-            }
-        } else if (std::strcmp(type, "IEND") == 0) {
-            break;
-        }
-    }
-    return info;
-}
-
-static ExifInfo parseExif(const std::string& path, const std::string& bytes) {
-    std::string lower = path;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    if (lower.ends_with(".jpg") || lower.ends_with(".jpeg"))
-        return parseJpeg(bytes);
-    if (lower.ends_with(".png"))
-        return parsePng(bytes);
-    ExifInfo info;
-    return info; // unsupported format — caller shows just filename
-}
-
-} // anonymous namespace
-
-// ── The picture ───────────────────────────────────────────────────────────────
-
-// What's shown, and how: fitted to the view, scaled, and moved.
-struct Picture {
-    std::vector<uint8_t> pixels;
-    uint32_t w = 0, h = 0, id = 0;
-    float scale = 1.0f, pan_x = 0.0f, pan_y = 0.0f;
-    float view_w = 0.0f, view_h = 0.0f;   // the view's size, when it was last drawn
-
-    [[nodiscard]] float shownW() const { return w && h ? static_cast<float>(w) * fit() * scale : 0.0f; }
-    [[nodiscard]] float shownH() const { return w && h ? static_cast<float>(h) * fit() * scale : 0.0f; }
-    void pan(float dx, float dy) {
-        pan_x += dx;
-        pan_y += dy;
-        keep();
-    }
-    // Scaled, what's at (x, y) of the view staying there.
-    void zoom(float by, float x, float y) {
-        const float to = std::clamp(scale * by, 0.1f, 8.0f);
-        const float r = to / scale, cx = x - view_w / 2, cy = y - view_h / 2;
-        pan_x = cx - (cx - pan_x) * r;
-        pan_y = cy - (cy - pan_y) * r;
-        scale = to;
-        keep();
-    }
-    // No further than its edges.
-    void keep() {
-        const float mx = std::max(0.0f, (shownW() - view_w) / 2), my = std::max(0.0f, (shownH() - view_h) / 2);
-        pan_x = std::clamp(pan_x, -mx, mx);
-        pan_y = std::clamp(pan_y, -my, my);
-    }
+class App {
+public:
+    std::shared_ptr<Widget> build();
+    void start(XBusClient& bus, const std::string& first);
 
 private:
-    [[nodiscard]] float fit() const { return std::min(view_w / static_cast<float>(w), view_h / static_cast<float>(h)); }
+    // Opening
+    void openPicked(const std::string& dir);
+    void openFd(UniqueFd fd, const std::string& path);
+    void openHere(size_t which);                    // of the folder's
+    void load(picture::Loader::Fd fd, const std::string& path);
+    void loaded(picture::Loaded l);
+    void step(int by);
+    void slideshow(bool on);
+    // Asks first, if there are changes that would be lost.
+    void leave(std::function<void()> then);
+
+    // The folder
+    void haveFolder(MediaFolder::Got got, bool asked);
+    void lookAround();
+    void listFolder(picture::Loader::Fd dir, const std::string& folder);
+
+    // Changing
+    void add(picture::Step s);
+    void look(int which, float to);
+    void show(bool fresh);                          // the picture with its edits
+    void crop(bool on);
+    void applyCrop();
+    void askSize();
+    void undo() { if (view_->cropping()) return; edits_.undo(); show(false); }
+    void redo() { if (view_->cropping()) return; edits_.redo(); show(false); }
+    void saveCopy(std::function<void()> then = nullptr);
+    void replace();
+    void write(UniqueFd fd, const std::string& path, picture::Format as, bool same_file, std::function<void()> then);
+
+    void print();
+    void panel(int which);                          // 0 none, 1 what it is, 2 changing it
+    void fillPanel();
+    void tell();
+    bool key(const InputMessage& m);
+    void frame();
+    void note(const std::string& text) { note_->setText(text); note_until_ = Clock::now() + std::chrono::seconds(4); XApplication::requestFrame(); XApplication::wakeIn(4100); }
+
+    XBusClient* bus_ = nullptr;
+    picture::Loader loader_{[](std::function<void()> f) { XApplication::post(std::move(f)); }};
+
+    // What's open
+    std::string path_, error_;
+    picture::Loader::Fd fd_;                        // the user's own, when they picked it: may be written to
+    std::vector<std::shared_ptr<const picture::Image>> frames_;
+    std::vector<int> times_;
+    size_t frame_ = 0;
+    Clock::time_point next_frame_{};
+    picture::Size whole_;
+    std::shared_ptr<const std::string> file_;
+    bool loading_ = false, writing_ = false;
+
+    picture::History edits_;
+    std::vector<picture::Step> made_for_;           // the steps `made_` has
+    std::shared_ptr<const picture::Image> small_, made_;   // to work on: no larger than a screen
+    int sliding_ = -1;
+    Clock::time_point slid_{};
+
+    // Its folder
+    UniqueFd folder_;                               // the one the user chose
+    std::string folder_name_;
+    picture::Loader::Fd here_;
+    std::string here_name_;
+    std::vector<std::string> names_;
+    size_t at_ = 0;
+
+    int panel_shown_ = 0;
+    bool strip_on_ = true, slides_ = false;
+    Clock::time_point next_slide_{}, note_until_{}, moved_{};
+    float mouse_x_ = -1, mouse_y_ = -1;
+
+    std::shared_ptr<picture::View> view_;
+    std::shared_ptr<picture::Strip> strip_;
+    std::shared_ptr<TextWidget> title_, count_, note_, middle_;
+    std::shared_ptr<ButtonWidget> percent_, prev_, next_, slides_button_, edit_, info_, full_, undo_, redo_, replace_, folder_button_;
+    std::shared_ptr<SliderWidget> sliders_[4];
+    std::shared_ptr<SegmentedControlWidget> ratio_;
+    std::shared_ptr<FlexRow> bar_, body_, note_box_, title_box_, more_box_;
+    std::shared_ptr<FlexColumn> side_, middle_box_;
+    std::shared_ptr<ScrollViewWidget> side_scroll_;
 };
 
-class RenderPicture : public RenderNode {
-public:
-    explicit RenderPicture(std::shared_ptr<Picture> p) : p_(std::move(p)) { setKeepColors(true); }
-    [[nodiscard]] Size performLayout(const Constraints& c) noexcept override { return {c.max_width_, c.max_height_}; }
-    void paintSelf(fbx::xrender::DisplayList& dl, Offset at) noexcept override {
-        p_->view_w = size_.width_;
-        p_->view_h = size_.height_;
-        p_->keep();   // (the window may have been resized)
-        const float w = p_->shownW(), h = p_->shownH();
-        if (w <= 0 || h <= 0 || p_->pixels.empty()) return;
-        // The part of it in the view.
-        const float x = (size_.width_ - w) / 2 + p_->pan_x, y = (size_.height_ - h) / 2 + p_->pan_y;
-        const float x0 = std::max(0.0f, x), y0 = std::max(0.0f, y);
-        const float x1 = std::min(size_.width_, x + w), y1 = std::min(size_.height_, y + h);
-        if (x1 <= x0 || y1 <= y0) return;
-        fbx::shared::ImageData d{};
-        d.x_ = at.x_ + x0;
-        d.y_ = at.y_ + y0;
-        d.width_ = x1 - x0;
-        d.height_ = y1 - y0;
-        d.texture_id_ = p_->id;
-        d.pixel_ptr_ = p_->pixels.data();
-        d.pixel_width_ = p_->w;
-        d.pixel_height_ = p_->h;
-        d.uv_x0_ = (x0 - x) / w;
-        d.uv_y0_ = (y0 - y) / h;
-        d.uv_x1_ = (x1 - x) / w;
-        d.uv_y1_ = (y1 - y) / h;
-        dl.addCommand(fbx::shared::CommandType::DrawImage, {reinterpret_cast<const uint8_t*>(&d), sizeof(d)});
+// ── Opening ─────────────────────────────────────────────────────────────────────
+
+void App::leave(std::function<void()> then) {
+    if (!edits_.unsaved()) return then();
+    Dialog::show("Save the changes to " + nameOf(path_) + "?", "They're lost if you don't save them.", {
+        {"Don't Save", [this, then] { edits_.clear(); then(); }},
+        {"Cancel", nullptr},
+        {"Save a Copy…", [this, then] { saveCopy(then); }, true},
+    });
+}
+
+void App::openPicked(const std::string& dir) {
+    if (!bus_) return;
+    XFileDialog::pickToOpen(*bus_, "Open Picture", dir, [this](XFileDialog::Picked p) {
+        if (p.cancelled) return;
+        if (!p.fd) return note("Couldn't open that file: " + p.error);
+        auto fd = std::make_shared<UniqueFd>(std::move(p.fd));
+        leave([this, fd, path = p.path] { openFd(std::move(*fd), path); });
+    });
+}
+
+void App::openFd(UniqueFd fd, const std::string& path) {
+    slideshow(false);
+    fd_ = std::make_shared<UniqueFd>(std::move(fd));
+    load(fd_, path);
+    lookAround();
+}
+
+void App::openHere(size_t which) {
+    if (which >= names_.size() || !here_) return;
+    const std::string path = here_name_ + "/" + names_[which];
+    auto fd = std::make_shared<UniqueFd>(::openat(here_->get(), names_[which].c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (!*fd) return note("Couldn't open " + names_[which]);
+    fd_ = nullptr;                                  // (this one is for reading only)
+    at_ = which;
+    strip_->setCurrent(which);
+    load(fd, path);
+}
+
+void App::load(picture::Loader::Fd fd, const std::string& path) {
+    path_ = path;
+    loading_ = true;
+    crop(false);
+    edits_.clear();
+    loader_.load(std::move(fd), nameOf(path), [this](picture::Loaded l) { loaded(std::move(l)); });
+    tell();
+}
+
+void App::loaded(picture::Loaded l) {
+    loading_ = false;
+    error_ = l.error;
+    file_ = l.file;
+    whole_ = l.whole;
+    frames_.clear();
+    times_.clear();
+    frame_ = 0;
+    small_ = made_ = nullptr;
+    made_for_.clear();
+    if (file_ && l.frames.empty() && lower(path_).ends_with(".svg")) {
+        int w = 0, h = 0;
+        XApplication::windowSize(w, h);
+        const auto room = [](int n) { return static_cast<uint32_t>(std::clamp(static_cast<float>(n) * displayScale(), 512.0f, 4096.0f)); };
+        if (auto svg = fbx::xrender::SvgEngine::decode(*file_, room(w), room(h))) {
+            whole_ = {svg->width_, svg->height_};
+            frames_.push_back(std::make_shared<picture::Image>(picture::Image{std::move(svg->pixels_), svg->width_, svg->height_}));
+            times_.push_back(0);
+        } else error_ = "it couldn't be drawn";
     }
-
-private:
-    std::shared_ptr<Picture> p_;
-};
-
-class PictureElement : public Element {
-public:
-    PictureElement(std::shared_ptr<Widget> w, std::shared_ptr<Picture> p) {
-        widget_ = std::move(w);
-        renderNode_ = std::make_shared<RenderPicture>(std::move(p));
+    for (auto& f : l.frames) {
+        frames_.push_back(std::make_shared<picture::Image>(picture::Image{std::move(f.rgba), l.shown.w, l.shown.h}));
+        times_.push_back(f.ms);
     }
-    void mount(std::shared_ptr<Element> parent) noexcept override {
-        parent_ = parent;
-        renderNode_->setOwnerElement(shared_from_this());
+    if (!frames_.empty()) next_frame_ = Clock::now() + std::chrono::milliseconds(times_[0]);
+    else if (error_.empty()) error_ = "there's no picture in it";
+    show(true);
+    fillPanel();
+    tell();
+    XApplication::setTitle("Image Viewer — " + nameOf(path_));
+}
+
+void App::step(int by) {
+    if (names_.size() < 2 || at_ >= names_.size()) return;
+    const size_t n = names_.size(), to = (at_ + n + static_cast<size_t>(by + static_cast<int>(n))) % n;
+    leave([this, to] { openHere(to); });
+}
+
+void App::slideshow(bool on) {
+    on = on && names_.size() > 1;
+    slides_ = on;
+    next_slide_ = Clock::now() + std::chrono::seconds(4);
+    slides_button_->setText(on ? "Stop" : "Slideshow");
+    if (on) { panel(0); XApplication::wakeIn(4000); }
+}
+
+// ── The folder ──────────────────────────────────────────────────────────────────
+
+void App::haveFolder(MediaFolder::Got got, bool asked) {
+    if (got.cancelled) return;
+    if (!got.fd) { if (asked && !got.error.empty()) note(got.error); return tell(); }
+    folder_ = std::move(got.fd);
+    folder_name_ = got.folder;
+    if (asked && !path_.empty() && !path_.starts_with(folder_name_ + "/")) note(nameOf(path_) + " isn't in that folder");
+    lookAround();
+}
+
+// The others where the open one is, or, with nothing open, those of the folder itself.
+void App::lookAround() {
+    const std::string where = folderOf(path_);
+    if (here_ && !where.empty() && where == here_name_) {
+        if (const auto it = std::find(names_.begin(), names_.end(), nameOf(path_)); it != names_.end()) { at_ = static_cast<size_t>(it - names_.begin()); strip_->setCurrent(at_); }
+        return tell();
     }
-    void update(std::shared_ptr<Widget> w) noexcept override { widget_ = std::move(w); }
-    void unmount() noexcept override { parent_.reset(); }
-};
-
-class PictureWidget : public Widget {
-public:
-    explicit PictureWidget(std::shared_ptr<Picture> p) : p_(std::move(p)) {}
-    [[nodiscard]] std::shared_ptr<Element> createElement() noexcept override {
-        return std::make_shared<PictureElement>(shared_from_this(), p_);
+    here_ = nullptr;
+    names_.clear();
+    strip_->set({});
+    if (folder_ && (path_.empty() || where == folder_name_ || where.starts_with(folder_name_ + "/"))) {
+        const std::string below = path_.empty() || where == folder_name_ ? "." : where.substr(folder_name_.size() + 1);
+        auto dir = std::make_shared<UniqueFd>(::openat(folder_.get(), below.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (*dir) listFolder(dir, below == "." ? folder_name_ : where);
     }
+    tell();
+}
 
-private:
-    std::shared_ptr<Picture> p_;
-};
+void App::listFolder(picture::Loader::Fd dir, const std::string& folder) {
+    const int copy = ::openat(dir->get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR* d = copy >= 0 ? ::fdopendir(copy) : nullptr;
+    if (!d) { if (copy >= 0) ::close(copy); return; }
+    names_.clear();
+    while (const dirent* e = ::readdir(d)) {
+        if (e->d_name[0] == '.' || !isPicture(e->d_name) || names_.size() >= 5000) continue;
+        struct stat st{};
+        if (::fstatat(dir->get(), e->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) names_.emplace_back(e->d_name);
+    }
+    ::closedir(d);
+    std::sort(names_.begin(), names_.end(), nameBefore);
+    here_ = std::move(dir);
+    here_name_ = folder;
+    const auto it = std::find(names_.begin(), names_.end(), nameOf(path_));
+    at_ = it == names_.end() ? 0 : static_cast<size_t>(it - names_.begin());
+    strip_->set(names_);
+    strip_->setCurrent(at_);
+    // The small ones nearest to this one first.
+    std::vector<std::string> order;
+    for (size_t i = 0; i < names_.size(); ++i) {
+        if (at_ + i < names_.size()) order.push_back(names_[at_ + i]);
+        if (i > 0 && i <= at_) order.push_back(names_[at_ - i]);
+    }
+    if (order.size() > 600) order.resize(600);
+    loader_.small(here_, std::move(order), static_cast<uint32_t>(picture::Strip::kCell * std::max(1.0f, displayScale())), [this](const std::string& name, picture::Image i) {
+        strip_->setImage(name, std::move(i));
+        XApplication::requestFrame();
+    });
+    if (path_.empty() && !names_.empty()) openHere(0);
+}
 
-// ── App ───────────────────────────────────────────────────────────────────────
+// ── Changing ────────────────────────────────────────────────────────────────────
+
+void App::show(bool fresh) {
+    XApplication::requestFrame();
+    if (frames_.empty()) return view_->clear();
+    const auto& now = edits_.now();
+    const picture::Size size = picture::sizeAfter(whole_, now.steps);
+    if (now.none()) view_->set(frames_[frame_], whole_, fresh);
+    else {
+        // Worked out on a copy as large as a screen; the file gets the whole.
+        if (!small_) {
+            const auto& f = *frames_[frame_];
+            const double k = std::min(1.0, 2048.0 / std::max(f.w, f.h));
+            small_ = k < 1 ? std::make_shared<picture::Image>(picture::resized(f, static_cast<uint32_t>(std::max(1.0, f.w * k)), static_cast<uint32_t>(std::max(1.0, f.h * k)))) : frames_[frame_];
+        }
+        if (!made_ || made_for_ != now.steps) {
+            made_ = now.steps.empty() ? small_ : std::make_shared<picture::Image>(picture::apply(*small_, whole_, now.steps));
+            made_for_ = now.steps;
+        }
+        auto out = std::make_shared<picture::Image>(*made_);
+        picture::apply(*out, now.look);
+        view_->set(out, size, fresh);
+    }
+    const picture::Look& l = now.look;
+    const float to[] = {l.brightness, l.contrast, l.colour, l.warmth};
+    for (size_t i = 0; i < 4; ++i) sliders_[i]->setValue(to[i]);
+    tell();
+}
+
+void App::add(picture::Step s) {
+    if (frames_.empty() || loading_ || view_->cropping()) return;
+    slideshow(false);
+    edits_.add(s);
+    show(false);
+}
+
+void App::look(int which, float to) {
+    if (frames_.empty() || loading_) return;
+    if (std::abs(to) < 0.04f) to = 0;               // (its middle is easy to find again)
+    picture::Look l = edits_.now().look;
+    (which == 0 ? l.brightness : which == 1 ? l.contrast : which == 2 ? l.colour : l.warmth) = to;
+    const auto now = Clock::now();
+    edits_.look(l, which == sliding_ && now - slid_ < std::chrono::seconds(1));
+    sliding_ = which;
+    slid_ = now;
+    show(false);
+}
+
+void App::crop(bool on) {
+    if (on == view_->cropping() || (on && (frames_.empty() || loading_))) return;
+    view_->crop(on);
+    fillPanel();
+    tell();
+    XApplication::requestFrame();
+}
+
+void App::applyCrop() {
+    const auto f = view_->frame();
+    crop(false);
+    if (f.w < 0.9999 || f.h < 0.9999) add({Kind::Crop, f.x, f.y, f.w, f.h});
+}
+
+void App::askSize() {
+    if (frames_.empty() || loading_) return;
+    const picture::Size now = picture::sizeAfter(whole_, edits_.now().steps);
+    auto id = std::make_shared<uint64_t>(0);
+    auto keep = std::make_shared<bool>(true);
+    const auto field = [](uint32_t v, const char* name) {
+        auto f = std::make_shared<TextInputWidget>(std::to_string(v));
+        f->setFixedSize(110, 36);
+        f->setPadding(8);
+        f->setBorderRadius(6);
+        f->setBackgroundColor(Color{0.25f, 0.25f, 0.28f, 1.0f});
+        f->setAccessibilityLabel(name);
+        return f;
+    };
+    auto w = field(now.w, "Width"), h = field(now.h, "Height");
+    const std::weak_ptr<TextInputWidget> ww = w, wh = h;
+    const auto other = [keep](const std::weak_ptr<TextInputWidget>& to, uint32_t mine, uint32_t its) {
+        return [keep, to, mine, its](const std::string& s) {
+            const auto t = to.lock();
+            if (const double v = std::atof(s.c_str()); t && *keep && v >= 1) t->setText(std::to_string(std::max(1L, std::lround(v * its / mine))));
+        };
+    };
+    w->setOnChanged(other(wh, now.w, now.h));
+    h->setOnChanged(other(ww, now.h, now.w));
+    const auto go = [this, id, ww, wh, now] {
+        const auto a = ww.lock(), b = wh.lock();
+        const long x = a ? std::atol(a->text().c_str()) : 0, y = b ? std::atol(b->text().c_str()) : 0;
+        if (x < 1 || y < 1 || x > 20000 || y > 20000 || x * y > 200'000'000) return note("Each side from 1 to 20000 pixels");
+        OverlayManager::instance().dismiss(*id);
+        if (static_cast<uint32_t>(x) != now.w || static_cast<uint32_t>(y) != now.h) add({Kind::Resize, 0, 0, 1, 1, static_cast<uint32_t>(x), static_cast<uint32_t>(y)});
+    };
+    w->setOnSubmit([go](const std::string&) { go(); });
+    h->setOnSubmit([go](const std::string&) { go(); });
+    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(s, size); t->setColor(c); return t; };
+    auto sizes = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{w, text("×", 15, kDim), h, text("pixels", 13, kDim)});
+    sizes->setGap(10);
+    sizes->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    auto keeps = std::make_shared<SwitchWidget>(true, [keep](bool on) { *keep = on; });
+    keeps->setAccessibilityLabel("Keep its shape");
+    auto shape = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{keeps, text("Keep its shape", 13, kBright)});
+    shape->setGap(10);
+    shape->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    auto no = std::make_shared<ButtonWidget>("Cancel", [id] { OverlayManager::instance().dismiss(*id); });
+    auto yes = std::make_shared<ButtonWidget>("Resize", go);
+    no->setPadding(9);
+    yes->setPadding(9);
+    auto buttons = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{std::make_shared<Spacer>(0, 0, true), no, yes});
+    buttons->setGap(8);
+    auto column = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{text("Resize", 16, kBright), sizes, shape, buttons});
+    column->setFixedSize(380, 0);
+    column->setGap(14);
+    column->setPadding(18);
+    column->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+    column->setBackgroundColor(Color{0.17f, 0.17f, 0.19f, 1.0f});
+    column->setBorderRadius(10);
+    OverlaySpec o;
+    o.content = column;
+    o.centered = true;
+    o.modal = true;
+    *id = OverlayManager::instance().show(std::move(o));
+}
+
+// ── Saving ──────────────────────────────────────────────────────────────────────
+
+void App::saveCopy(std::function<void()> then) {
+    if (!bus_ || !file_ || frames_.empty() || writing_ || view_->cropping()) return;
+    // The same kind of file, if one can be made; its name, and that it's another.
+    const std::string name = nameOf(path_);
+    const size_t dot = name.rfind('.');
+    const picture::Format own = picture::formatOf(name);
+    const std::string suggested = name.substr(0, dot) + " edited" + (own == picture::Format::None ? ".png" : name.substr(dot));
+    std::string start = folderOf(path_).starts_with('/') ? folderOf(path_) + "//" + suggested : suggested;
+    if (start.size() >= sizeof(FileChooserRequest::initial_path_)) start = suggested;
+    XFileDialog::pickToSave(*bus_, "Save a Copy", start, [this, own, then](XFileDialog::Picked p) {
+        if (p.cancelled) return;
+        if (!p.fd) return note("Couldn't save there: " + p.error);
+        picture::Format as = picture::formatOf(p.path);
+        if (as == picture::Format::None) {
+            as = own == picture::Format::None ? picture::Format::Png : own;
+            note(std::string("Names end in .jpg, .png or .webp: saved as ") + (as == picture::Format::Jpeg ? "JPEG" : as == picture::Format::Png ? "PNG" : "WebP"));
+        }
+        write(std::move(p.fd), p.path, as, p.path == path_, then);
+    });
+}
+
+void App::replace() {
+    if (!fd_ || !*fd_ || !file_ || writing_ || view_->cropping() || edits_.now().none()) return;
+    const picture::Format as = picture::formatOf(path_);
+    if (as == picture::Format::None) return;
+    Dialog::show("Replace " + nameOf(path_) + "?", "The picture as it was can't be got back. Save a Copy keeps both.", {
+        {"Cancel", nullptr},
+        {"Replace", [this, as] {
+            UniqueFd mine(::fcntl(fd_->get(), F_DUPFD_CLOEXEC, 0));
+            if (!mine) return note("Couldn't replace it");
+            write(std::move(mine), path_, as, true, nullptr);
+        }, true},
+    });
+}
+
+static bool putAll(int fd, const std::string& bytes) {
+    for (size_t at = 0; at < bytes.size();) {
+        const ssize_t n = ::pwrite(fd, bytes.data() + at, bytes.size() - at, static_cast<off_t>(at));
+        if (n <= 0) { if (n < 0 && errno == EINTR) continue; return false; }
+        at += static_cast<size_t>(n);
+    }
+    return ::ftruncate(fd, static_cast<off_t>(bytes.size())) == 0 && ::fsync(fd) == 0;
+}
+
+void App::write(UniqueFd fd, const std::string& path, picture::Format as, bool same_file, std::function<void()> then) {
+    writing_ = true;
+    tell();
+    auto to = std::make_shared<UniqueFd>(std::move(fd));
+    // (Drawn here, or one of several: there's no one picture in the file to read again.)
+    if (lower(path_).ends_with(".svg") || frames_.size() > 1) {
+        picture::Image i = picture::apply(*frames_[frame_], whole_, edits_.now().steps);
+        picture::apply(i, edits_.now().look);
+        std::string error;
+        const std::string bytes = picture::encoded(i, as, error);
+        writing_ = false;
+        if (bytes.empty() || !putAll(to->get(), bytes)) note("Couldn't save it: " + (error.empty() ? std::string(std::strerror(errno)) : error));
+        else { edits_.saved(); note("Saved as " + nameOf(path)); if (then) then(); }
+        return tell();
+    }
+    loader_.save(file_, nameOf(path_), edits_.now(), as, [this, to, path, same_file, then, was = file_](std::string bytes, std::string error) {
+        writing_ = false;
+        if (bytes.empty()) { note("Couldn't save it: " + error); return tell(); }
+        if (!putAll(to->get(), bytes)) {
+            const std::string why = std::strerror(errno);
+            // (The disk is full, say: what was in the file goes back.)
+            const bool back = same_file && putAll(to->get(), *was);
+            note("Couldn't save it: " + why + (back ? ". The picture is as it was." : ""));
+            return tell();
+        }
+        edits_.saved();
+        note(same_file ? "Saved" : "Saved as " + nameOf(path));
+        if (then) return then();
+        if (same_file && path == path_) {           // the file is another one now: from here on that's the original
+            auto fresh = std::make_shared<UniqueFd>(::fcntl(to->get(), F_DUPFD_CLOEXEC, 0));
+            fd_ = to;
+            if (*fresh) load(fresh, path);
+        }
+        if (here_ && folderOf(path) == here_name_) {
+            const auto dir = here_;
+            const std::string folder = here_name_;
+            listFolder(dir, folder);
+        }
+        tell();
+    });
+}
+
+// ── The window's parts ──────────────────────────────────────────────────────────
+
+void App::print() {
+    if (!view_->image() || view_->cropping()) return;
+    const auto shown = view_->image();              // (the next picture may be up by the time it's printed)
+    Print::document(nameOf(path_), {.pages = 1}, [shown, name = nameOf(path_)](const Print::Job& job, std::string& error) {
+        return picturePdf(name, shown->rgba.data(), shown->w, shown->h, job.paper, error);
+    });
+}
+
+void App::panel(int which) {
+    if (view_->cropping()) crop(false);
+    panel_shown_ = which;
+    fillPanel();
+    tell();
+    XApplication::requestFrame();
+}
+
+void App::fillPanel() {
+    const bool full = XApplication::isFullscreen();
+    const bool shown = panel_shown_ != 0 && !full;
+    if (shown != (body_->children().size() == 2)) {
+        body_->clearChildren();
+        body_->addChild(view_);
+        if (shown) body_->addChild(side_scroll_);
+    }
+    side_->clearChildren();
+    if (!shown) return;
+    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(s, size); t->setColor(c); return t; };
+    if (panel_shown_ == 1) {
+        side_->addChild(text("About This Picture", 15, kBright));
+        const auto line = [&](const char* what, const std::string& is) {
+            if (is.empty()) return;
+            auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{text(what, 11, kDim), text(is, 13, kBright)});
+            c->setGap(2);
+            side_->addChild(c);
+        };
+        if (path_.empty()) return;
+        const picture::Details d = file_ ? picture::detailsOf(*file_) : picture::Details{};
+        line("Name", nameOf(path_));
+        if (whole_.w) line("Size", std::format("{} × {} pixels", whole_.w, whole_.h));
+        if (file_) line("File", sizeText(file_->size()));
+        if (frames_.size() > 1) line("Pictures", std::format("{}, moving", frames_.size()));
+        line("Taken", d.taken);
+        line("Camera", d.model.starts_with(d.make) || d.model.empty() ? (d.model.empty() ? d.make : d.model) : d.make + " " + d.model);
+        line("Exposure", d.exposure);
+        line("Aperture", d.aperture);
+        line("ISO", d.iso);
+        line("Lens", d.length);
+        return;
+    }
+    const auto button = [](const char* label, const char* name, std::function<void()> press) {
+        auto b = std::make_shared<ButtonWidget>(label, std::move(press));
+        b->setPadding(9);
+        if (name) b->setAccessibilityLabel(name);
+        return b;
+    };
+    const auto row = [](std::vector<std::shared_ptr<Widget>> w) { for (const auto& b : w) b->setFlexGrow(1); auto r = std::make_shared<FlexRow>(std::move(w)); r->setGap(8); return r; };
+    if (view_->cropping()) {
+        side_->addChild(text("Crop", 15, kBright));
+        side_->addChild(text("Drag the frame's sides or corners.", 12, kDim));
+        side_->addChild(ratio_);
+        side_->addChild(row({button("Cancel", nullptr, [this] { crop(false); }), button("Crop", "Crop to the frame", [this] { applyCrop(); })}));
+        return;
+    }
+    side_->addChild(text("Edit", 15, kBright));
+    side_->addChild(row({button("⟲", "Turn to the left", [this] { add({Kind::TurnLeft}); }), button("⟳", "Turn to the right", [this] { add({Kind::TurnRight}); })}));
+    side_->addChild(row({button("Flip ↔", "Flip left and right", [this] { add({Kind::FlipAcross}); }), button("Flip ↕", "Flip upside down", [this] { add({Kind::FlipDown}); })}));
+    side_->addChild(row({button("Crop…", nullptr, [this] { crop(true); }), button("Resize…", nullptr, [this] { askSize(); })}));
+    static constexpr const char* kNames[] = {"Brightness", "Contrast", "Colour", "Warmth"};
+    for (size_t i = 0; i < 4; ++i) {
+        auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{text(kNames[i], 12, kDim), sliders_[i]});
+        c->setGap(4);
+        c->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        side_->addChild(c);
+    }
+    side_->addChild(row({undo_, redo_}));
+    side_->addChild(button("Start Over", nullptr, [this] { edits_.startOver(); show(false); }));
+    side_->addChild(std::make_shared<DividerWidget>());
+    side_->addChild(button("Save a Copy…", nullptr, [this] { saveCopy(); }));
+    side_->addChild(replace_);
+    if (frames_.size() > 1) side_->addChild(text("Edits are of the picture shown;\nthe copy doesn't move.", 12, kDim));
+}
+
+void App::tell() {
+    const bool any = !frames_.empty();
+    const size_t n = names_.size();
+    title_->setText(path_.empty() ? "No picture" : nameOf(path_) + (edits_.unsaved() ? " — edited" : ""));
+    count_->setText(n > 0 && at_ < n && names_[at_] == nameOf(path_) ? std::format("{} / {}", at_ + 1, n) : "");
+    percent_->setText(any ? std::format("{}%", view_->percent()) : "—");
+    prev_->setDisabled(n < 2);
+    next_->setDisabled(n < 2);
+    slides_button_->setDisabled(n < 2);
+    undo_->setDisabled(!edits_.canUndo());
+    redo_->setDisabled(!edits_.canRedo());
+    replace_->setDisabled(!fd_ || edits_.now().none() || picture::formatOf(path_) == picture::Format::None || writing_ || frames_.size() > 1);
+    middle_->setText(any || loading_ ? "" : path_.empty() ? "Open a picture, or drop one here" : "Can't show " + nameOf(path_) + ": " + error_);
+    middle_->setColor(path_.empty() ? kDim : Color{0.95f, 0.60f, 0.55f, 1.0f});
+    // Nothing is known of the folder the open one is in: say how it could be.
+    middle_box_->setVisibility(!any && !loading_);
+    folder_button_->setText(folder_ ? "Change Folder…" : "See the Folder…");
+    XApplication::requestFrame();
+}
+
+bool App::key(const InputMessage& m) {
+    if (m.type_ != InputEventType::KeyPress || m.value_b_ == 0 || !OverlayManager::instance().empty() || (m.modifiers_ & (4u | 8u))) return false;
+    if (Print::isShortcut(static_cast<int>(m.type_), m.value_a_, m.value_b_, static_cast<int>(m.modifiers_))) { print(); return true; }
+    std::string role;
+    if (const auto f = XApplication::getFocusedElement()) role = f->getSemanticTree().role;
+    const bool shift = m.modifiers_ & 1u;
+    const int k = m.value_a_;
+    if (m.modifiers_ & 2u) {
+        switch (k) {
+        case 24: openPicked(""); return true;                                  // O
+        case 31: if (edits_.now().none()) return true; if (shift || replace_->isDisabled()) saveCopy(); else replace(); return true;   // S
+        case 44: if (shift) redo(); else undo(); return true;                  // Z
+        case 21: redo(); return true;                                          // Y
+        default: return false;
+        }
+    }
+    if (view_->cropping()) {
+        if (k == 28) { applyCrop(); return true; }                             // Enter
+        if (k == 1) { crop(false); return true; }                              // Esc
+        return false;
+    }
+    switch (k) {
+    case 106: if (role == "Slider") return false; slideshow(false); step(1); return true;     // Right
+    case 105: if (role == "Slider") return false; slideshow(false); step(-1); return true;    // Left
+    case 109: slideshow(false); step(1); return true;                          // Page Down, Page Up
+    case 104: slideshow(false); step(-1); return true;
+    case 57: if (role == "Button" || role == "Switch") return false; slideshow(!slides_); return true;   // Space
+    case 13: case 78: view_->zoom(1.25f); XApplication::requestFrame(); return true;
+    case 12: case 74: view_->zoom(0.8f); XApplication::requestFrame(); return true;
+    case 11: view_->fit(); tell(); return true;                                // 0, 1
+    case 2: view_->actual(); tell(); return true;
+    case 19: add({shift ? Kind::TurnLeft : Kind::TurnRight}); return true;     // R
+    case 18: panel(panel_shown_ == 2 ? 0 : 2); return true;                    // E
+    case 23: panel(panel_shown_ == 1 ? 0 : 1); return true;                    // I
+    case 46: if (panel_shown_ != 2) panel(2); crop(true); return true;         // C
+    case 33: case 87: XApplication::setFullscreen(!XApplication::isFullscreen()); return true;   // F, F11
+    case 1:
+        if (slides_) { slideshow(false); return true; }
+        if (XApplication::isFullscreen()) { XApplication::setFullscreen(false); return true; }
+        return false;
+    default: return false;
+    }
+}
+
+void App::frame() {
+    const auto now = Clock::now();
+    const auto wake = [&](Clock::time_point at) { XApplication::wakeIn(std::max(1.0, std::chrono::duration<double, std::milli>(at - now).count())); };
+    // A moving one goes on, unless it's being changed.
+    if (frames_.size() > 1 && edits_.now().none() && !view_->cropping()) {
+        if (now >= next_frame_) {
+            frame_ = (frame_ + 1) % frames_.size();
+            small_ = made_ = nullptr;
+            view_->set(frames_[frame_], whole_, false);
+            next_frame_ = now + std::chrono::milliseconds(times_[frame_]);
+            XApplication::requestFrame();
+        }
+        wake(next_frame_);
+    }
+    if (slides_ && !loading_) {
+        if (now >= next_slide_) { next_slide_ = now + std::chrono::seconds(4); step(1); }
+        wake(next_slide_);
+    }
+    note_box_->setVisibility(!note_->text().empty() && now < note_until_);
+
+    // In full screen there's the picture; the bars come with the pointer.
+    int w = 0, h = 0;
+    XApplication::windowSize(w, h);
+    const auto width = static_cast<float>(w), height = static_cast<float>(h);
+    const bool full = XApplication::isFullscreen();
+    float x = 0, y = 0;
+    XApplication::cursorPosition(x, y);
+    if (x != mouse_x_ || y != mouse_y_) { mouse_x_ = x; mouse_y_ = y; moved_ = now; if (full) XApplication::wakeIn(2600); }
+    const bool bars = !full || (now - moved_ < std::chrono::milliseconds(2500) && !slides_);
+    const bool strip = strip_on_ && strip_->count() > 1 && bars && !view_->cropping();
+    bar_->setVisibility(bars);
+    strip_->setVisibility(strip);
+    bar_->setFixedSize(width, kBarH);
+    body_->setFixedSize(width, std::max(60.0f, height - (full ? 0 : kBarH)));
+    body_->setMargin(full ? 0 : kBarH, 0, 0, 0);
+    view_->clear_bottom = strip && !full ? picture::Strip::kHeight : 0;
+    strip_->setFixedSize(width - (body_->children().size() == 2 ? kPanelW : 0), picture::Strip::kHeight);
+    side_->setFixedSize(kPanelW, 0);
+    middle_box_->setFixedSize(width - (body_->children().size() == 2 ? kPanelW : 0), height);
+    note_box_->setMargin(full ? 24 : kBarH + 16, body_->children().size() == 2 ? kPanelW + 20 : 24, 0, 0);
+    full_->setText(full ? "Leave" : "Full Screen");
+    edit_->setText(panel_shown_ == 2 ? "Done" : "Edit");
+    if (const bool room = w >= 1080; room == title_box_->children().empty()) {
+        if (room) { title_box_->addChild(title_); title_box_->addChild(count_); } else title_box_->clearChildren();
+    }
+    if (const bool room = w >= 820; room == more_box_->children().empty()) {       // (Ctrl+P and Space still do it)
+        if (room) { more_box_->addChild(slides_button_); more_box_->addChild(info_); } else more_box_->clearChildren();
+    }
+}
+
+std::shared_ptr<Widget> App::build() {
+    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(s, size); t->setColor(c); return t; };
+    const auto button = [](const char* label, const char* name, std::function<void()> press) {
+        auto b = std::make_shared<ButtonWidget>(label, std::move(press));
+        b->setPadding(8);
+        if (name) b->setAccessibilityLabel(name);   // (its symbol says nothing to a screen reader)
+        return b;
+    };
+    view_ = std::make_shared<picture::View>();
+    view_->setFlexGrow(1);
+    view_->on_zoom = [this] { tell(); };
+    view_->on_twice = [this] { if (view_->fitted()) view_->actual(); else view_->fit(); tell(); };
+    view_->on_swipe = [this](int by) { slideshow(false); step(by); };
+    strip_ = std::make_shared<picture::Strip>();
+    strip_->setStackAnchor(StackAnchor::BottomLeft);
+    strip_->on_pressed = [this](size_t i) { slideshow(false); if (i != at_ || frames_.empty()) leave([this, i] { openHere(i); }); };
+
+    title_ = text("No picture", 13, kBright);
+    count_ = text("", 12, kDim);
+    title_box_ = std::make_shared<FlexRow>();
+    title_box_->setGap(10);
+    title_box_->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    prev_ = button("◀", "The picture before this one", [this] { slideshow(false); step(-1); });
+    next_ = button("▶", "The next picture", [this] { slideshow(false); step(1); });
+    percent_ = button("—", "Size. Press for all of it, or a pixel for a pixel", [this] { if (view_->fitted()) view_->actual(); else view_->fit(); tell(); });
+    slides_button_ = button("Slideshow", nullptr, [this] { slideshow(!slides_); });
+    info_ = button("Info", nullptr, [this] { panel(panel_shown_ == 1 ? 0 : 1); });
+    edit_ = button("Edit", nullptr, [this] { panel(panel_shown_ == 2 ? 0 : 2); });
+    full_ = button("Full Screen", nullptr, [] { XApplication::setFullscreen(!XApplication::isFullscreen()); });
+    folder_button_ = button("See the Folder…", "Choose the folder your pictures are in, to go through it", [this] {
+        if (bus_) MediaFolder::choose(*bus_, [this](MediaFolder::Got g) { haveFolder(std::move(g), true); });
+    });
+    more_box_ = std::make_shared<FlexRow>();
+    more_box_->setGap(6);
+    bar_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
+        button("Open…", nullptr, [this] { openPicked(""); }), folder_button_, button("Print", nullptr, [this] { print(); }), prev_, next_,
+        button("−", "Smaller", [this] { view_->zoom(0.8f); XApplication::requestFrame(); }), percent_, button("+", "Larger", [this] { view_->zoom(1.25f); XApplication::requestFrame(); }),
+        title_box_, std::make_shared<Spacer>(0, 0, true), more_box_, edit_, full_});
+    bar_->setGap(6);
+    bar_->setPadding(6);
+    bar_->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    bar_->setBackgroundColor(kBar);
+
+    static constexpr const char* kNames[] = {"Brightness", "Contrast", "Colour", "Warmth"};
+    for (int i = 0; i < 4; ++i) {
+        sliders_[i] = std::make_shared<SliderWidget>(0.0f, -1.0f, 1.0f);
+        sliders_[i]->setFixedSize(0, 22);
+        sliders_[i]->setAccessibilityLabel(kNames[i]);
+        sliders_[i]->setOnChanged([this, i](float v) { look(i, v); });
+    }
+    undo_ = button("Undo", nullptr, [this] { undo(); });
+    redo_ = button("Redo", nullptr, [this] { redo(); });
+    replace_ = button("Replace Original…", nullptr, [this] { replace(); });
+    for (const auto& b : {undo_, redo_, replace_}) b->setPadding(9);
+    static constexpr double kRatios[] = {0, 1, 4.0 / 3, 3.0 / 2, 16.0 / 9};
+    ratio_ = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{"Any", "1:1", "4:3", "3:2", "16:9"}, 0, [this](int i) {
+        double r = kRatios[std::clamp(i, 0, 4)];
+        const picture::Size s = picture::sizeAfter(whole_, edits_.now().steps);
+        if (r > 0 && s.h > s.w) r = 1 / r;          // (an upright picture gets an upright frame)
+        view_->setRatio(r);
+        XApplication::requestFrame();
+    }, 46.0f);
+
+    side_ = std::make_shared<FlexColumn>();
+    side_->setGap(12);
+    side_->setPadding(14);
+    side_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+    side_scroll_ = std::make_shared<ScrollViewWidget>(side_);
+    side_scroll_->setFixedSize(kPanelW, 0);
+    side_scroll_->setBackgroundColor(kPanel);
+    body_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{view_});
+    body_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+    body_->setBackgroundColor(Color{0.07f, 0.07f, 0.08f, 1.0f});
+
+    middle_ = text("Open a picture, or drop one here", 14, kDim);
+    middle_box_ = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{middle_});
+    middle_box_->setMainAxisAlignment(MainAxisAlignment::Center);
+    middle_box_->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    note_ = text("", 14, Color{1, 1, 1, 1});
+    note_box_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{note_});
+    note_box_->setPadding(10);
+    note_box_->setBorderRadius(8);
+    note_box_->setBackgroundColor(Color{0, 0, 0, 0.75f});
+    note_box_->setKeepColors(true);
+    note_box_->setVisibility(false);
+    note_box_->setStackAnchor(StackAnchor::TopRight);
+
+    XApplication::setOnShortcut([this](const InputMessage& m) { return key(m); });
+    XApplication::setOnFrame([this] { frame(); });
+    XApplication::setOnCloseRequest([this] { leave([] { AppSettings::flush(); XApplication::closeWindow(); }); });
+    return std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{body_, middle_box_, strip_, note_box_, bar_});
+}
+
+void App::start(XBusClient& bus, const std::string& first) {
+    bus_ = &bus;
+    XApplication::setTitle("Image Viewer");
+    XApplication::setOnFullscreen([this](bool) { moved_ = Clock::now(); fillPanel(); XApplication::wakeIn(2600); });
+    for (const char* mime : {"image/*", "image/jpeg", "image/png", "image/gif", "image/webp"}) {
+        MimeSetDefaultRequest req{};
+        std::strncpy(req.mime_type_, mime, sizeof(req.mime_type_) - 1);
+        std::strncpy(req.app_id_, "com.freebsdx.imageviewer", sizeof(req.app_id_) - 1);
+        bus.Call("com.freebsdx.MIME", static_cast<uint32_t>(MimeOpcode::SetDefaultHandler), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, nullptr);
+    }
+    bus.OnBroadcast([this](const XBusMessage& m) {
+        if (!MediaFolder::isRevoked(m)) return;
+        // What's open stays, being open; its neighbours go.
+        folder_ = UniqueFd{};
+        folder_name_.clear();
+        here_ = nullptr;
+        here_name_.clear();
+        names_.clear();
+        strip_->set({});
+        slideshow(false);
+        loader_.small(nullptr, {}, 0, nullptr);
+        note("The folder was taken back in Settings");
+        tell();
+    });
+    // A file dragged out of Files comes open. From elsewhere it's a path this sandbox can't
+    // open: ask through the picker, starting in its folder.
+    XApplication::setOnDrop("text/uri-list", [this](float, float, const std::string& data) {
+        const std::string path = uriToPath(data);
+        auto fd = std::make_shared<UniqueFd>(XApplication::takeDroppedFile());
+        if (path.empty() || !isPicture(path)) return;
+        if (!*fd) return openPicked(folderOf(path));
+        leave([this, fd, path] { openFd(std::move(*fd), path); });
+    });
+    // The file it was started with, and the rest of its folder. (This runs before the
+    // sandbox starts, the one time a path can be opened.)
+    if (!first.empty()) {
+        const std::string dir = folderOf(first).empty() ? "." : folderOf(first);
+        UniqueFd fd(::open(first.c_str(), O_RDWR | O_CLOEXEC));
+        const bool mine = static_cast<bool>(fd);
+        if (!fd) fd = UniqueFd(::open(first.c_str(), O_RDONLY | O_CLOEXEC));
+        if (!fd) { note("Couldn't open " + nameOf(first)); tell(); return; }
+        auto all = std::make_shared<UniqueFd>(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (*all) {
+            cap_rights_t rights;
+            cap_rights_init(&rights, CAP_LOOKUP, CAP_READ, CAP_SEEK, CAP_FSTAT, CAP_FSTATAT, CAP_FCNTL);
+            (void)cap_rights_limit(all->get(), &rights);
+        }
+        const std::string path = dir == "." ? "./" + nameOf(first) : first;
+        auto opened = std::make_shared<UniqueFd>(std::move(fd));
+        load(opened, path);
+        if (mine) fd_ = opened;
+        if (*all) listFolder(all, dir);
+    }
+    MediaFolder::open(bus, [this, alone = first.empty()](MediaFolder::Got g) {
+        folder_ = std::move(g.fd);
+        folder_name_ = folder_ ? g.folder : "";
+        if (!here_ && (alone || !path_.empty())) lookAround();
+        tell();
+    });
+    tell();
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
-    // ── Viewer state ──────────────────────────────────────────────────────────
-    static std::vector<std::string> files;    // directory image list
-    static int   file_idx      = 0;
-    static auto  picture       = std::make_shared<Picture>();
-    static bool  info_open_    = false;
-    static bool  slideshow_    = false;
-    static std::atomic<bool> ss_running_{false};
-
-    // Widgets updated across functions
-    static std::shared_ptr<FlexColumn> img_area;    // image + gesture
-    static std::shared_ptr<FlexColumn> info_col;    // EXIF sidebar
-    static std::shared_ptr<TextWidget> filename_lbl;
-    static std::shared_ptr<TextWidget> counter_lbl;
-    static std::shared_ptr<TextWidget> zoom_lbl;
-    static std::shared_ptr<TextWidget> slideshow_lbl;
-    static std::shared_ptr<FlexRow>    body_row;
-    static std::shared_ptr<Widget>     viewer;      // the picture, dragged and zoomed
-
-    // Forward declarations
-    static std::function<void(int)>   open_index;
-    static std::function<void()>      rebuild_info;
-    static std::function<void()>      start_slideshow;
-    static std::function<void()>      stop_slideshow;
-
-    // ── Where the images come from ────────────────────────────────────────────
-    // The folder of a file given at launch (opened before the sandbox, and
-    // limited to reading what's in it), or the one file picked afterwards.
-    static int dir_fd = -1;
-    static fbx::xserver::UniqueFd picked_fd;
-
-    static std::string loaded_path;     // what the fields below hold
-    static std::string loaded_bytes;
-    static std::string load_error;
-
-    static auto load_image = [](const std::string& path) {
-        loaded_path = path;
-        picture->pixels.clear();
-        retireImageId(picture->id);
-        picture->id = nextImageId();
-        loaded_bytes.clear();
-        load_error.clear();
-
-        fbx::xserver::UniqueFd sibling;
-        int fd = picked_fd.get();
-        if (fd < 0) {
-            sibling = fbx::xserver::UniqueFd(::openat(dir_fd, basename(path).c_str(), O_RDONLY | O_CLOEXEC));
-            fd = sibling.get();
-        }
-        if (fd < 0) { load_error = std::strerror(errno); return; }
-        if (!readAllFd(fd, loaded_bytes)) { load_error = "couldn't read the file"; return; }
-
-        std::string lower = path;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-        if (lower.ends_with(".svg")) {
-            auto svg = fbx::xrender::SvgEngine::decode(loaded_bytes, 1024, 768);
-            if (!svg) { load_error = "the SVG couldn't be drawn"; return; }
-            picture->pixels = std::move(svg->pixels_);
-            picture->w = svg->width_;
-            picture->h = svg->height_;
-            return;
-        }
-        (void)decodeImageFd(fd, basename(path), picture->pixels, picture->w, picture->h, load_error);
-    };
-
-    // Show the file `index` of `found`, giving up what was shown before.
-    static auto show_files = [](std::vector<std::string> found, const std::string& current) {
-        stop_slideshow();
-        files = std::move(found);
-        file_idx = 0;
-        for (int i = 0; i < (int)files.size(); ++i)
-            if (files[i] == current) { file_idx = i; break; }
-        loaded_path.clear();
-        open_index(file_idx);
-        XApplication::setTitle(std::string("Image Viewer — ") + basename(current));
-    };
-
-    // Past start-up the sandbox opens no paths: the user picks, in the shell.
-    static auto pick_image = [](const std::string& folder) {
-        auto* bus = XApplication::getBus();
-        if (!bus) return;
-        XFileDialog::pickToOpen(*bus, "Open Image", folder, [](XFileDialog::Picked p) {
-            if (p.cancelled) return;
-            if (!p.fd) {
-                if (filename_lbl) filename_lbl->setText("Couldn't open that file: " + p.error);
-                return;
-            }
-            picked_fd = std::move(p.fd);
-            show_files({p.path}, p.path);
-        });
-    };
-
-    // ── Rebuild EXIF sidebar ──────────────────────────────────────────────────
-    rebuild_info = []() {
-        if (!info_col) return;
-        info_col->clearChildren();
-
-        auto row = [](const std::string& k, const std::string& v)
-            -> std::shared_ptr<Widget> {
-            auto kw = std::make_shared<TextWidget>(k + ":", 11.0f);
-            kw->setColor(Color{0.6f, 0.6f, 0.65f, 1.0f});
-            auto vw = std::make_shared<TextWidget>(v.empty() ? "—" : v, 11.0f);
-            vw->setColor(Color{0.9f, 0.9f, 0.9f, 1.0f});
-            vw->setFlexGrow(1.0f);
-            auto r = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{kw, std::make_shared<Spacer>(6,0), vw});
-            r->setCrossAxisAlignment(CrossAxisAlignment::Start);
-            r->setPadding(2.0f);
-            return r;
-        };
-
-        if (files.empty()) return;
-        const std::string& path = files[file_idx];
-        ExifInfo ex = parseExif(path, loaded_bytes);
-
-        auto hdr = std::make_shared<TextWidget>("Image Info", 13.0f);
-        hdr->setColor(Color{0.9f, 0.9f, 0.9f, 1.0f});
-        info_col->addChild([&]{ auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{hdr}); c->setPadding(4.0f); return c; }());
-        info_col->addChild(std::make_shared<DividerWidget>());
-
-        info_col->addChild(row("File",  basename(path)));
-        info_col->addChild(row("Size",  fileSizeStr(loaded_bytes.size())));
-        if (ex.width && ex.height) {
-            info_col->addChild(row("Dims",
-                std::to_string(ex.width) + " × " + std::to_string(ex.height)));
-        }
-        if (!ex.make.empty())          info_col->addChild(row("Make",  ex.make));
-        if (!ex.model.empty())         info_col->addChild(row("Model", ex.model));
-        if (!ex.date_time.empty())     info_col->addChild(row("Date",  ex.date_time));
-        if (!ex.exposure_time.empty()) info_col->addChild(row("Exp",   ex.exposure_time + " s"));
-        if (!ex.f_number.empty())      info_col->addChild(row("f/",    ex.f_number));
-        if (!ex.iso.empty())           info_col->addChild(row("ISO",   ex.iso));
-    };
-
-    // ── Open image at index ───────────────────────────────────────────────────
-    open_index = [](int idx) {
-        if (files.empty()) return;
-        idx = ((idx % (int)files.size()) + (int)files.size()) % (int)files.size();
-        file_idx = idx;
-
-        // Reset zoom & pan
-        picture->scale = 1.0f;
-        picture->pan_x = picture->pan_y = 0.0f;
-
-        const std::string path = files[file_idx];
-        if (path != loaded_path) load_image(path);
-
-        if (filename_lbl) filename_lbl->setText(basename(path));
-        if (counter_lbl)
-            counter_lbl->setText(std::to_string(file_idx + 1) + " / " +
-                                 std::to_string(files.size()));
-        if (zoom_lbl) zoom_lbl->setText("100%");
-
-        // Rebuild image display
-        if (img_area) {
-            img_area->clearChildren();
-            const bool shown = !picture->pixels.empty();
-            img_area->setCrossAxisAlignment(shown ? CrossAxisAlignment::Stretch : CrossAxisAlignment::Center);
-            if (!shown) {
-                auto msg = std::make_shared<TextWidget>(
-                    "Can't show " + basename(path) + ": " + load_error, 14.0f);
-                msg->setColor(Color{0.95f, 0.60f, 0.55f, 1.0f});
-                img_area->addChild(msg);
-                if (info_open_) rebuild_info();
-                return;
-            }
-
-            img_area->addChild(viewer);
-        }
-
-        if (info_open_) rebuild_info();
-    };
-
-    // Zoom, about a point of the view or its middle.
-    static auto zoom = [](float by, float x, float y) {
-        picture->zoom(by, x, y);
-        if (zoom_lbl) zoom_lbl->setText(std::to_string(static_cast<int>(std::lround(picture->scale * 100))) + "%");
-        XApplication::requestFrame();
-    };
-    static auto zoom_middle = [](float by) { zoom(by, picture->view_w / 2, picture->view_h / 2); };
-
-    viewer = std::make_shared<GestureDetectorWidget>(
-        std::make_shared<PictureWidget>(picture),
-        nullptr,
-        [](float dx, float dy) {
-            picture->pan(dx, dy);
-            XApplication::requestFrame();
-        },
-        [](float by, float dx, float dy) {
-            picture->pan(dx, dy);
-            zoom_middle(by);
-        },
-        [](float amount, float x, float y) { zoom(std::exp(std::clamp(-amount, -15.0f, 15.0f) * 0.015f), x, y); });
-    viewer->setFlexGrow(1.0f);
-
-    // ── Slideshow ─────────────────────────────────────────────────────────────
-    start_slideshow = []() {
-        if (ss_running_.exchange(true)) return;
-        slideshow_ = true;
-        if (slideshow_lbl) slideshow_lbl->setText("⏸ Slide");
-        std::thread([]() {
-            while (ss_running_.load()) {
-                std::this_thread::sleep_for(std::chrono::seconds(4));
-                // (On the UI thread: the widgets are its.)
-                if (ss_running_.load())
-                    XApplication::post([] { if (slideshow_) open_index(file_idx + 1); });
-            }
-        }).detach();
-    };
-
-    stop_slideshow = []() {
-        ss_running_.store(false);
-        slideshow_ = false;
-        if (slideshow_lbl) slideshow_lbl->setText("▶ Slide");
-    };
-
-    // ── Toolbar ───────────────────────────────────────────────────────────────
-    auto prev_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" ← ", 14.0f),
-        []() { stop_slideshow(); open_index(file_idx - 1); });
-    prev_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-
-    auto next_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" → ", 14.0f),
-        []() { stop_slideshow(); open_index(file_idx + 1); });
-    next_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-
-    slideshow_lbl = std::make_shared<TextWidget>("▶ Slide", 12.0f);
-    auto ss_btn = std::make_shared<ButtonWidget>(slideshow_lbl, []() {
-        if (slideshow_) stop_slideshow();
-        else            start_slideshow();
-    });
-    ss_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-
-    zoom_lbl = std::make_shared<TextWidget>("100%", 12.0f);
-    zoom_lbl->setColor(Color{0.75f, 0.75f, 0.75f, 1.0f});
-
-    auto zoom_in_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" + ", 14.0f),
-        []() { zoom_middle(1.25f); });
-    zoom_in_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-
-    auto zoom_out_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" − ", 14.0f),
-        []() { zoom_middle(1.0f / 1.25f); });
-    zoom_out_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-
-    auto zoom_reset_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" 1:1 ", 12.0f),
-        []() {
-            picture->pan_x = picture->pan_y = 0.0f;
-            zoom_middle(1.0f / picture->scale);
-        });
-    zoom_reset_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-
-    filename_lbl = std::make_shared<TextWidget>("No image", 13.0f);
-    filename_lbl->setColor(Color{0.9f, 0.9f, 0.9f, 1.0f});
-    filename_lbl->setFlexGrow(1.0f);
-
-    counter_lbl = std::make_shared<TextWidget>("", 12.0f);
-    counter_lbl->setColor(Color{0.6f, 0.6f, 0.6f, 1.0f});
-
-    // Info panel toggle button
-    auto info_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" ℹ ", 14.0f),
-        []() {
-            info_open_ = !info_open_;
-            body_row->clearChildren();
-            body_row->addChild(img_area);
-            if (info_open_) body_row->addChild(info_col);
-            if (info_open_) rebuild_info();
-        });
-    info_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-
-    // Their symbols say nothing to a screen reader: these are its names.
-    prev_btn->setAccessibilityLabel("Previous image");
-    next_btn->setAccessibilityLabel("Next image");
-    zoom_in_btn->setAccessibilityLabel("Zoom in");
-    zoom_out_btn->setAccessibilityLabel("Zoom out");
-    zoom_reset_btn->setAccessibilityLabel("Actual size");
-    info_btn->setAccessibilityLabel("Image info");
-
-    auto open_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" Open… ", 12.0f), []() { pick_image(""); });
-    open_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-
-    // (A copy: the next picture may be on the screen by the time it's printed.)
-    static auto print_picture = []() {
-        if (picture->pixels.empty()) return;
-        auto shown = std::make_shared<const std::vector<uint8_t>>(picture->pixels);
-        Print::document(basename(loaded_path), {.pages = 1}, [shown, name = basename(loaded_path), w = picture->w, h = picture->h]
-                        (const Print::Job& job, std::string& error) {
-            return picturePdf(name, shown->data(), static_cast<uint32_t>(w), static_cast<uint32_t>(h), job.paper, error);
-        });
-    };
-    auto print_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>(" Print ", 12.0f), []() { print_picture(); });
-    print_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
-
-    auto toolbar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        open_btn,
-        std::make_shared<Spacer>(4, 0),
-        print_btn,
-        std::make_shared<Spacer>(8, 0),
-        prev_btn,
-        std::make_shared<Spacer>(4, 0),
-        next_btn,
-        std::make_shared<Spacer>(8, 0),
-        ss_btn,
-        std::make_shared<Spacer>(12, 0),
-        filename_lbl,
-        std::make_shared<Spacer>(8, 0),
-        counter_lbl,
-        std::make_shared<Spacer>(12, 0),
-        zoom_out_btn,
-        std::make_shared<Spacer>(4, 0),
-        zoom_lbl,
-        std::make_shared<Spacer>(4, 0),
-        zoom_in_btn,
-        std::make_shared<Spacer>(4, 0),
-        zoom_reset_btn,
-        std::make_shared<Spacer>(8, 0),
-        info_btn,
-    });
-    toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    toolbar->setPadding(6.0f);
-    toolbar->setGap(0.0f);
-    toolbar->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
-    toolbar->setFixedSize(0.0f, 44.0f);
-
-    // ── Image area ────────────────────────────────────────────────────────────
-    img_area = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    img_area->setMainAxisAlignment(MainAxisAlignment::Center);
-    img_area->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    img_area->setFlexGrow(1.0f);
-    img_area->setBackgroundColor(Color{0.08f, 0.08f, 0.09f, 1.0f});
-
-    // Placeholder before any image is loaded
-    auto placeholder = std::make_shared<TextWidget>("Open an image, or drop one here", 14.0f);
-    placeholder->setColor(Color{0.56f, 0.56f, 0.60f, 1.0f});   // ≥ 4.5:1 on the dark canvas
-    img_area->addChild(placeholder);
-
-    // ── EXIF sidebar ──────────────────────────────────────────────────────────
-    info_col = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    info_col->setFixedSize(200.0f, 0.0f);
-    info_col->setBackgroundColor(Color{0.12f, 0.12f, 0.15f, 1.0f});
-    info_col->setPadding(8.0f);
-    info_col->setGap(4.0f);
-
-    // ── Body row ──────────────────────────────────────────────────────────────
-    body_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        img_area,   // (and info_col, when asked for)
-    });
-    body_row->setGap(0.0f);
-    body_row->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    body_row->setFlexGrow(1.0f);
-
-    // ── Root ──────────────────────────────────────────────────────────────────
-    auto root = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{
-        toolbar,
-        std::make_shared<DividerWidget>(1.0f),
-        body_row,
-    });
-    root->setGap(0.0f);
-    root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // fills the window
-    root->setBackgroundColor(Color{0.08f, 0.08f, 0.09f, 1.0f});
-
-    // ── Pre-load from command line ────────────────────────────────────────────
-    std::string preload;
+    std::string first;
     // xshell opens files with "--open <path>"; a bare path works too.
     for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--open") { if (i + 1 < argc) preload = argv[i + 1]; break; }
-        if (!a.empty() && a[0] != '-') { preload = a; break; }
+        const std::string a = argv[i];
+        if (a == "--open") { if (i + 1 < argc) first = argv[i + 1]; break; }
+        if (!a.empty() && a[0] != '-') { first = a; break; }
     }
-
-    // ── Launch ────────────────────────────────────────────────────────────────
-    return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
-                             /*is_shell=*/false,
-        [preload](XBusClient& xbus) {
-            XApplication::setTitle("Image Viewer");
-            XApplication::setOnShortcut([](const InputMessage& e) {
-                if (!Print::isShortcut(static_cast<int>(e.type_), e.value_a_, e.value_b_, static_cast<int>(e.modifiers_))) return false;
-                print_picture();
-                return true;
-            });
-
-            // Register as MIME handler for common image types
-            auto reg_mime = [&](const char* mime) {
-                MimeSetDefaultRequest req{};
-                std::strncpy(req.mime_type_, mime, sizeof(req.mime_type_) - 1);
-                std::strncpy(req.app_id_, "com.freebsdx.imageviewer",
-                             sizeof(req.app_id_) - 1);
-                xbus.Call("com.freebsdx.MIME",
-                          static_cast<uint32_t>(MimeOpcode::SetDefaultHandler),
-                          {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                          nullptr);
-            };
-            reg_mime("image/*");
-            reg_mime("image/jpeg");
-            reg_mime("image/png");
-            reg_mime("image/gif");
-            reg_mime("image/webp");
-
-            // A file dragged out of Files comes open. From elsewhere it's a path this
-            // sandbox can't open: ask through the picker, starting in its folder.
-            XApplication::setOnDrop("text/uri-list",
-                [](float, float, const std::string& data) {
-                    std::string path = data;
-                    while (!path.empty() &&
-                           (path.back() == '\n' || path.back() == '\r'))
-                        path.pop_back();
-                    if (path.starts_with("file://")) path = path.substr(7);
-                    if (path.empty() || !isImageFile(path)) return;
-                    if (auto fd = XApplication::takeDroppedFile()) {
-                        picked_fd = std::move(fd);
-                        show_files({path}, path);
-                    } else
-                        pick_image(fs::path(path).parent_path().string());
-                });
-
-            // The file from the command line, and the rest of its folder. This
-            // runs before the sandbox starts, the one time a path can be opened.
-            if (!preload.empty() && isImageFile(preload)) {
-                fs::path dir = fs::path(preload).parent_path();
-                if (dir.empty()) dir = ".";
-                dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-                if (dir_fd >= 0) {
-                    cap_rights_t rights;
-                    cap_rights_init(&rights, CAP_LOOKUP, CAP_READ, CAP_SEEK, CAP_FSTAT);
-                    (void)cap_rights_limit(dir_fd, &rights);
-                }
-                std::vector<std::string> found;
-                std::error_code ec;
-                for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
-                    if (it->is_regular_file(ec) && isImageFile(it->path()))
-                        found.push_back(it->path().string());
-                std::sort(found.begin(), found.end());
-                if (std::find(found.begin(), found.end(), preload) == found.end())
-                    found.push_back(preload);
-                show_files(std::move(found), preload);
-            }
-        });
+    static App app;
+    auto root = app.build();
+    return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false, [first](XBusClient& bus) { app.start(bus, first); });
 }
