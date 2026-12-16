@@ -71,7 +71,76 @@ std::vector<Share> shares(uint32_t from, uint32_t to) {
     return out;
 }
 
+// Lines with round ends, as wide as `thick`. (All of them first, then the colour once:
+// where they cross it's no stronger.)
+void drawLines(Image& to, const std::vector<std::vector<Step::Point>>& lines, double thick, uint32_t colour) {
+    const double r = std::max(0.7, thick / 2);
+    double l = 1e9, t = 1e9, rr = -1e9, b = -1e9;
+    for (const auto& line : lines) for (const auto& p : line) { l = std::min(l, p.x); t = std::min(t, p.y); rr = std::max(rr, p.x); b = std::max(b, p.y); }
+    const auto clampTo = [](double v, uint32_t most) { return static_cast<int>(std::clamp(v, 0.0, static_cast<double>(most))); };
+    const int x0 = clampTo(l - r - 1, to.w), y0 = clampTo(t - r - 1, to.h), x1 = clampTo(rr + r + 2, to.w), y1 = clampTo(b + r + 2, to.h);
+    if (x1 <= x0 || y1 <= y0) return;
+    const int wide = x1 - x0;
+    std::vector<uint8_t> cover(static_cast<size_t>(wide) * static_cast<size_t>(y1 - y0));
+    const auto segment = [&](Step::Point p, Step::Point q) {
+        const double dx = q.x - p.x, dy = q.y - p.y, len2 = dx * dx + dy * dy;
+        const int ya = std::max(y0, static_cast<int>(std::floor(std::min(p.y, q.y) - r - 1))), yb = std::min(y1, static_cast<int>(std::ceil(std::max(p.y, q.y) + r + 2)));
+        const int xa = std::max(x0, static_cast<int>(std::floor(std::min(p.x, q.x) - r - 1))), xb = std::min(x1, static_cast<int>(std::ceil(std::max(p.x, q.x) + r + 2)));
+        for (int y = ya; y < yb; ++y) {
+            uint8_t* row = &cover[static_cast<size_t>(y - y0) * static_cast<size_t>(wide)];
+            for (int x = xa; x < xb; ++x) {
+                const double px = x + 0.5 - p.x, py = y + 0.5 - p.y, k = len2 > 0 ? std::clamp((px * dx + py * dy) / len2, 0.0, 1.0) : 0.0;
+                const double in = r + 0.5 - std::hypot(px - k * dx, py - k * dy);
+                if (in <= 0) continue;
+                uint8_t& c = row[x - x0];
+                c = std::max(c, static_cast<uint8_t>(std::min(1.0, in) * 255));
+            }
+        }
+    };
+    for (const auto& line : lines) {
+        if (line.size() == 1) segment(line[0], line[0]);
+        for (size_t i = 1; i < line.size(); ++i) segment(line[i - 1], line[i]);
+    }
+    const int rgb[] = {static_cast<int>(colour >> 16 & 255), static_cast<int>(colour >> 8 & 255), static_cast<int>(colour & 255)};
+    for (int y = y0; y < y1; ++y) {
+        uint8_t* out = &to.rgba[(static_cast<size_t>(y) * to.w + static_cast<size_t>(x0)) * 4];
+        const uint8_t* row = &cover[static_cast<size_t>(y - y0) * static_cast<size_t>(wide)];
+        for (int x = 0; x < wide; ++x, out += 4) {
+            const int a = row[x];
+            if (!a) continue;
+            for (int c = 0; c < 3; ++c) out[c] = static_cast<uint8_t>((rgb[c] * a + out[c] * (255 - a) + 127) / 255);
+            out[3] = static_cast<uint8_t>(a + out[3] * (255 - a) / 255);
+        }
+    }
+}
+
+// `over` onto it, its corner at x, y.
+void drawOver(Image& to, const Image& over, int64_t x, int64_t y) {
+    for (int64_t j = std::max<int64_t>(0, -y); j < over.h && y + j < to.h; ++j)
+        for (int64_t i = std::max<int64_t>(0, -x); i < over.w && x + i < to.w; ++i) {
+            const uint8_t* in = &over.rgba[static_cast<size_t>((j * over.w + i) * 4)];
+            uint8_t* out = &to.rgba[static_cast<size_t>(((y + j) * to.w + x + i) * 4)];
+            const int a = in[3];
+            if (!a) continue;
+            for (int c = 0; c < 3; ++c) out[c] = static_cast<uint8_t>((in[c] * a + out[c] * (255 - a) + 127) / 255);
+            out[3] = static_cast<uint8_t>(a + out[3] * (255 - a) / 255);
+        }
+}
+
 }  // namespace
+
+std::vector<std::vector<Step::Point>> linesOf(const Step& s, double w, double h) {
+    std::vector<Step::Point> p;
+    for (const auto& q : s.points) p.push_back({q.x * w, q.y * h});
+    if (p.empty()) return {};
+    if (s.kind == Kind::Pen || p.size() < 2) return {p};
+    const Step::Point a = p.front(), b = p.back();
+    if (s.kind == Kind::Box) return {{a, {b.x, a.y}, b, {a.x, b.y}, a}};
+    // The arrow's head, no longer than the arrow.
+    const double len = std::hypot(b.x - a.x, b.y - a.y), head = std::min(len * 0.6, std::max(w, h) * s.thick * 5), at = std::atan2(b.y - a.y, b.x - a.x);
+    const auto side = [&](double turn) { return Step::Point{b.x - head * std::cos(at + turn), b.y - head * std::sin(at + turn)}; };
+    return {{a, b}, {side(0.52), b, side(-0.52)}};
+}
 
 Image resized(const Image& from, uint32_t w, uint32_t h) {
     if (from.empty() || !w || !h || (w == from.w && h == from.h)) return from;
@@ -148,6 +217,24 @@ Image apply(const Image& from, Size original, const std::vector<Step>& steps) {
                 h = std::max(1u, static_cast<uint32_t>(std::lround(next.h * k2)));
             }
             now = resized(now, w, h);
+            break;
+        }
+        case Kind::Arrow:
+        case Kind::Box:
+        case Kind::Pen: drawLines(now, linesOf(k, now.w, now.h), k.thick * std::max(now.w, now.h), k.colour); break;
+        case Kind::Blur: {
+            // As few colours as there are squares: what was written there can't be got back.
+            const Part p = partOf(k, now.w, now.h);
+            const double square = std::max(2.0, std::max(now.w, now.h) / 90.0);
+            const auto few = [&](uint32_t n) { return std::max(1u, static_cast<uint32_t>(std::lround(n / square))); };
+            drawOver(now, resized(resized(cropped(now, p), few(p.w), few(p.h)), p.w, p.h), p.x, p.y);
+            break;
+        }
+        case Kind::Text: {
+            if (!k.text || k.text->empty()) break;
+            const double f = static_cast<double>(now.w) / whole.w;
+            const auto part = [&](uint32_t n) { return std::max(1u, static_cast<uint32_t>(std::lround(n * f))); };
+            drawOver(now, resized(*k.text, part(k.text->w), part(k.text->h)), std::llround(k.x * now.w), std::llround(k.y * now.h));
             break;
         }
         default: now = turned(now, k.kind); break;

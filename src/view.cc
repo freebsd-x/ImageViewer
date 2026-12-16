@@ -86,6 +86,12 @@ void View::keepInside() {
     pan_y_ = std::clamp(pan_y_, -my, my);
 }
 
+void View::mark(std::optional<Step> like) {
+    like_ = std::move(like);
+    drawn_.reset();
+    XApplication::requestFrame();
+}
+
 void View::crop(bool on) {
     cropping_ = on;
     frame_ = {};
@@ -130,6 +136,7 @@ public:
         const float x0 = std::max(0.0f, p.x), y0 = std::max(0.0f, p.y), x1 = std::min(size_.width_, p.x + p.w), y1 = std::min(size_.height_, p.y + p.h);
         if (x1 <= x0 || y1 <= y0) return;
         image(dl, *v->image_, v->id_, o.x_ + x0, o.y_ + y0, x1 - x0, y1 - y0, (x0 - p.x) / p.w, (y0 - p.y) / p.h, (x1 - p.x) / p.w, (y1 - p.y) / p.h);
+        if (v->drawn_) drawing(dl, *v->drawn_, o, p);
         if (!v->cropping_) return;
         // Darker outside the frame; thirds and handles on it.
         const auto& f = v->frame_;
@@ -153,6 +160,27 @@ public:
     }
 
 private:
+    // The one being made, quickly: the picture has it once it's done.
+    static void drawing(fbx::xrender::DisplayList& dl, const Step& s, Offset o, const View::Place& p) {
+        const float px = o.x_ + p.x, py = o.y_ + p.y;
+        if (s.kind == Step::Kind::Blur) {
+            const float x = px + static_cast<float>(s.x) * p.w, y = py + static_cast<float>(s.y) * p.h;
+            return rect(dl, x, y, static_cast<float>(s.w) * p.w, static_cast<float>(s.h) * p.h, {0.75f, 0.78f, 0.85f, 0.7f}, 2);
+        }
+        const float t = std::max(1.4f, static_cast<float>(s.thick) * std::max(p.w, p.h));
+        const Color c{static_cast<float>(s.colour >> 16 & 255) / 255, static_cast<float>(s.colour >> 8 & 255) / 255, static_cast<float>(s.colour & 255) / 255, 1};
+        for (const auto& line : linesOf(s, p.w, p.h))
+            for (size_t i = 0; i < line.size(); ++i) {
+                const auto& a = line[i];
+                const auto& b = line[i + 1 < line.size() ? i + 1 : i];
+                const double len = std::hypot(b.x - a.x, b.y - a.y);
+                const int n = std::min(1500, static_cast<int>(len / std::max(1.0f, t * 0.2f)));
+                for (int k = 0; k <= n; ++k) {
+                    const double f = n ? static_cast<double>(k) / n : 0;
+                    rect(dl, px + static_cast<float>(a.x + (b.x - a.x) * f) - t / 2, py + static_cast<float>(a.y + (b.y - a.y) * f) - t / 2, t, t, c, t / 2);
+                }
+            }
+    }
     std::weak_ptr<View> view_;
 };
 
@@ -221,7 +249,12 @@ public:
     }
 
 private:
-    enum : int { kPan = 1, kLeft = 2, kRight = 4, kTop = 8, kBottom = 16, kWhole = 32 };
+    enum : int { kPan = 1, kLeft = 2, kRight = 4, kTop = 8, kBottom = 16, kWhole = 32, kMark = 64 };
+
+    [[nodiscard]] static Step::Point spot(const View& v, float x, float y) {
+        const auto p = v.place();
+        return {std::clamp(static_cast<double>((x - p.x) / p.w), 0.0, 1.0), std::clamp(static_cast<double>((y - p.y) / p.h), 0.0, 1.0)};
+    }
 
     // What of the frame is there: its sides, its corners, or all of it.
     [[nodiscard]] static int partAt(const View& v, float x, float y) {
@@ -237,6 +270,7 @@ private:
     }
     [[nodiscard]] static CursorShape cursor(const View& v, float x, float y) {
         if (!v.image_) return CursorShape::Default;
+        if (v.like_) return CursorShape::Crosshair;
         if (!v.cropping_) return CursorShape::Grab;
         const int p = partAt(v, x, y);
         return p == 0 ? CursorShape::Default : p == kWhole ? CursorShape::Grab : CursorShape::Crosshair;
@@ -246,6 +280,15 @@ private:
         press_x_ = last_x_ = x;
         press_y_ = last_y_ = y;
         moved_ = false;
+        if (v.like_ && !v.cropping_) {
+            held_ = kMark;
+            v.drawn_ = v.like_;
+            v.drawn_->points = {spot(v, x, y)};
+            if (v.like_->kind == Step::Kind::Text) v.drawn_->x = v.drawn_->points[0].x, v.drawn_->y = v.drawn_->points[0].y;
+            if (v.like_->kind != Step::Kind::Pen) v.drawn_->points.push_back(v.drawn_->points[0]);
+            if (v.like_->kind == Step::Kind::Blur) v.drawn_->w = v.drawn_->h = 0;
+            return;
+        }
         held_ = v.cropping_ ? partAt(v, x, y) : kPan;
         from_ = v.frame_;
         if (!held_) held_ = kPan;
@@ -253,6 +296,13 @@ private:
 
     [[nodiscard]] bool up(View& v, float x, bool finger) {
         using Clock = std::chrono::steady_clock;
+        if (v.drawn_) {
+            const Step s = *std::exchange(v.drawn_, std::nullopt);
+            XApplication::requestFrame();
+            // (A press is a dot of the pen, or where words go; the others need a drag.)
+            if (v.on_mark && (moved_ || s.kind == Step::Kind::Pen || s.kind == Step::Kind::Text)) v.on_mark(s);
+            return true;
+        }
         if (v.cropping_) return true;
         if (moved_) {
             if (finger && v.fitted_ && std::abs(x - press_x_) > 80 && v.on_swipe) v.on_swipe(x < press_x_ ? 1 : -1);
@@ -271,6 +321,18 @@ private:
         last_x_ = x;
         last_y_ = y;
         XApplication::requestFrame();
+        if (held_ == kMark) {
+            if (!v.drawn_) return;
+            Step& s = *v.drawn_;
+            const auto q = spot(v, x, y);
+            if (s.kind == Step::Kind::Pen) s.points.push_back(q);
+            else if (s.kind == Step::Kind::Blur) {
+                const auto a = s.points[0];
+                s.x = std::min(a.x, q.x); s.y = std::min(a.y, q.y); s.w = std::abs(a.x - q.x); s.h = std::abs(a.y - q.y);
+            } else if (s.kind == Step::Kind::Text) s.x = q.x, s.y = q.y;
+            else s.points[1] = q;
+            return;
+        }
         if (held_ == kPan) {
             if (v.cropping_) return;
             v.pan_x_ += dx;

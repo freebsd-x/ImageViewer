@@ -10,10 +10,12 @@
 #include "loader.h"
 #include "save.h"
 #include "view.h"
+#include "words.h"
 
 #include "shared/protocol.h"
 #include "xkit/app_settings.h"
 #include "xkit/application.h"
+#include "xkit/clipboard.h"
 #include "xkit/dialog.h"
 #include "xkit/file_dialog.h"
 #include "xkit/folder_walk.h"
@@ -52,6 +54,13 @@ namespace {
 constexpr float kBarH = 44, kPanelW = 264;
 constexpr Color kBar{0.14f, 0.14f, 0.15f, 1.0f}, kPanel{0.13f, 0.13f, 0.14f, 1.0f}, kDim{0.7f, 0.7f, 0.7f, 1.0f}, kBright{0.95f, 0.95f, 0.95f, 1.0f};
 
+struct Tool { Kind kind; const char* name; const char* how; };
+constexpr Tool kTools[] = {{Kind::Arrow, "Arrow", "Drag to where it points."}, {Kind::Box, "Box", "Drag from corner to corner."}, {Kind::Pen, "Pen", "Draw."},
+                           {Kind::Text, "Text", "Press where the words go."}, {Kind::Blur, "Blur", "Drag over what's not to be seen."}};
+constexpr uint32_t kInks[] = {0xE5322D, 0xF59E0B, 0xFACC15, 0x22A559, 0x2F6FED, 0x111111, 0xFFFFFF};
+constexpr const char* kInkNames[] = {"Red", "Orange", "Yellow", "Green", "Blue", "Black", "White"};
+constexpr double kWidths[] = {0.0016, 0.0032, 0.0064}, kLetters[] = {0.014, 0.024, 0.042};   // of the longer side
+
 std::string nameOf(const std::string& path) { return path.substr(path.rfind('/') + 1); }
 std::string folderOf(const std::string& path) {
     const size_t slash = path.rfind('/');
@@ -80,7 +89,7 @@ std::string sizeText(size_t bytes) {
 class App {
 public:
     std::shared_ptr<Widget> build();
-    void start(XBusClient& bus, const std::string& first);
+    void start(XBusClient& bus, const std::string& first, bool to_mark);
 
 private:
     // Opening
@@ -106,6 +115,11 @@ private:
     void crop(bool on);
     void applyCrop();
     void askSize();
+    void tool(int which);                           // of kTools; -1: none
+    void marked(const picture::Step& s);
+    void askWords(picture::Step s);
+    void copy();
+    void paste();
     void undo() { if (view_->cropping()) return; edits_.undo(); show(false); }
     void redo() { if (view_->cropping()) return; edits_.redo(); show(false); }
     void saveCopy(std::function<void()> then = nullptr);
@@ -113,7 +127,7 @@ private:
     void write(UniqueFd fd, const std::string& path, picture::Format as, bool same_file, std::function<void()> then);
 
     void print();
-    void panel(int which);                          // 0 none, 1 what it is, 2 changing it
+    void panel(int which);                          // 0 none, 1 what it is, 2 changing it, 3 marking it
     void fillPanel();
     void tell();
     bool key(const InputMessage& m);
@@ -148,6 +162,9 @@ private:
     std::vector<std::string> names_;
     size_t at_ = 0;
 
+    int tool_ = -1;                                 // what a drag draws, and how
+    size_t colour_ = 0;
+    int width_ = 1;
     int panel_shown_ = 0;
     bool strip_on_ = true, slides_ = false;
     Clock::time_point next_slide_{}, note_until_{}, moved_{};
@@ -156,7 +173,7 @@ private:
     std::shared_ptr<picture::View> view_;
     std::shared_ptr<picture::Strip> strip_;
     std::shared_ptr<TextWidget> title_, count_, note_, middle_;
-    std::shared_ptr<ButtonWidget> percent_, prev_, next_, slides_button_, edit_, info_, full_, undo_, redo_, replace_, folder_button_;
+    std::shared_ptr<ButtonWidget> percent_, prev_, next_, slides_button_, edit_, mark_, info_, full_, undo_, redo_, replace_, folder_button_;
     std::shared_ptr<SliderWidget> sliders_[4];
     std::shared_ptr<SegmentedControlWidget> ratio_;
     std::shared_ptr<FlexRow> bar_, body_, note_box_, title_box_, more_box_;
@@ -239,6 +256,7 @@ void App::loaded(picture::Loaded l) {
     if (!frames_.empty()) next_frame_ = Clock::now() + std::chrono::milliseconds(times_[0]);
     else if (error_.empty()) error_ = "there's no picture in it";
     show(true);
+    if (panel_shown_ == 3) tool(std::max(0, tool_));
     fillPanel();
     tell();
     XApplication::setTitle("Image Viewer — " + nameOf(path_));
@@ -335,7 +353,10 @@ void App::show(bool fresh) {
             small_ = k < 1 ? std::make_shared<picture::Image>(picture::resized(f, static_cast<uint32_t>(std::max(1.0, f.w * k)), static_cast<uint32_t>(std::max(1.0, f.h * k)))) : frames_[frame_];
         }
         if (!made_ || made_for_ != now.steps) {
-            made_ = now.steps.empty() ? small_ : std::make_shared<picture::Image>(picture::apply(*small_, whole_, now.steps));
+            // (Only what's new: a drawing can have many.)
+            const bool more = made_ && now.steps.size() > made_for_.size() && std::equal(made_for_.begin(), made_for_.end(), now.steps.begin());
+            const size_t had = more ? made_for_.size() : 0;
+            made_ = now.steps.empty() ? small_ : std::make_shared<picture::Image>(picture::apply(more ? *made_ : *small_, picture::sizeAfter(whole_, {now.steps.begin(), now.steps.begin() + static_cast<std::ptrdiff_t>(had)}), {now.steps.begin() + static_cast<std::ptrdiff_t>(had), now.steps.end()}));
             made_for_ = now.steps;
         }
         auto out = std::make_shared<picture::Image>(*made_);
@@ -369,6 +390,7 @@ void App::look(int which, float to) {
 
 void App::crop(bool on) {
     if (on == view_->cropping() || (on && (frames_.empty() || loading_))) return;
+    if (on) tool(-1);
     view_->crop(on);
     fillPanel();
     tell();
@@ -379,6 +401,104 @@ void App::applyCrop() {
     const auto f = view_->frame();
     crop(false);
     if (f.w < 0.9999 || f.h < 0.9999) add({Kind::Crop, f.x, f.y, f.w, f.h});
+}
+
+// ── Marking it ──
+
+void App::tool(int which) {
+    tool_ = which;
+    if (which < 0 || frames_.empty()) view_->mark(std::nullopt);
+    else {
+        picture::Step s{kTools[which].kind};
+        s.colour = kInks[colour_];
+        s.thick = kWidths[width_];
+        view_->mark(s);
+    }
+    if (panel_shown_ == 3) fillPanel();
+    XApplication::requestFrame();
+}
+
+void App::marked(const picture::Step& s) {
+    if (s.kind == Kind::Text) return askWords(s);
+    if (s.kind == Kind::Blur && (s.w <= 0 || s.h <= 0)) return;
+    add(s);
+}
+
+void App::askWords(picture::Step s) {
+    auto id = std::make_shared<uint64_t>(0);
+    auto field = std::make_shared<TextInputWidget>("");
+    field->setPlaceholder("Words");
+    field->setFixedSize(320, 36);
+    field->setPadding(8);
+    field->setBorderRadius(6);
+    field->setBackgroundColor(Color{0.25f, 0.25f, 0.28f, 1.0f});
+    field->setAccessibilityLabel("The words to put there");
+    const std::weak_ptr<TextInputWidget> in = field;
+    const auto go = [this, id, in, at = s] {
+        picture::Step s = at;
+        const auto f = in.lock();
+        const std::string say = f ? f->text() : "";
+        OverlayManager::instance().dismiss(*id);
+        if (say.empty() || frames_.empty()) return;
+        const picture::Size now = picture::sizeAfter(whole_, edits_.now().steps);
+        auto made = std::make_shared<picture::Image>(picture::words(say, std::max(8.0, kLetters[width_] * std::max(now.w, now.h)), s.colour));
+        if (made->empty()) return note("Those can't be drawn");
+        s.y -= static_cast<double>(made->h) / now.h / 2;          // (their middle is where it was pressed)
+        s.points.clear();
+        s.text = std::move(made);
+        add(s);
+    };
+    field->setOnSubmit([go](const std::string&) { go(); });
+    auto no = std::make_shared<ButtonWidget>("Cancel", [id] { OverlayManager::instance().dismiss(*id); });
+    auto yes = std::make_shared<ButtonWidget>("Add", go);
+    no->setPadding(9);
+    yes->setPadding(9);
+    auto buttons = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{std::make_shared<Spacer>(0, 0, true), no, yes});
+    buttons->setGap(8);
+    auto column = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{field, buttons});
+    column->setFixedSize(352, 0);
+    column->setGap(12);
+    column->setPadding(16);
+    column->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+    column->setBackgroundColor(Color{0.17f, 0.17f, 0.19f, 1.0f});
+    column->setBorderRadius(10);
+    OverlaySpec o;
+    o.content = column;
+    o.centered = true;
+    o.modal = true;
+    *id = OverlayManager::instance().show(std::move(o));
+    XApplication::post([in] { if (const auto f = in.lock()) (void)XApplication::focusWidget(f); });
+}
+
+// The picture as it is now, to paste elsewhere.
+void App::copy() {
+    if (!bus_ || frames_.empty() || writing_ || view_->cropping()) return;
+    const auto have = [this](const std::string& png, const std::string& error) {
+        if (png.empty()) return note("Couldn't copy it: " + error);
+        Clipboard::setPicture(*bus_, png);
+        note("Copied");
+    };
+    if (file_ && !lower(path_).ends_with(".svg") && frames_.size() == 1)
+        return loader_.save(file_, nameOf(path_), edits_.now(), picture::Format::Png, have);
+    picture::Image i = picture::apply(*frames_[frame_], whole_, edits_.now().steps);
+    picture::apply(i, edits_.now().look);
+    std::string error;
+    const std::string png = picture::encoded(i, picture::Format::Png, error);
+    have(png, error);
+}
+
+void App::paste() {
+    if (!bus_) return;
+    Clipboard::getPicture(*bus_, [this](UniqueFd png) {
+        if (!png) return note("There's no picture to paste");
+        auto fd = std::make_shared<UniqueFd>(std::move(png));
+        leave([this, fd] {
+            slideshow(false);
+            fd_ = nullptr;                          // (it's in no file yet)
+            load(fd, "Pasted.png");
+            lookAround();
+        });
+    });
 }
 
 void App::askSize() {
@@ -544,6 +664,7 @@ void App::print() {
 void App::panel(int which) {
     if (view_->cropping()) crop(false);
     panel_shown_ = which;
+    tool(which == 3 ? std::max(0, tool_) : -1);
     fillPanel();
     tell();
     XApplication::requestFrame();
@@ -596,6 +717,46 @@ void App::fillPanel() {
         side_->addChild(row({button("Cancel", nullptr, [this] { crop(false); }), button("Crop", "Crop to the frame", [this] { applyCrop(); })}));
         return;
     }
+    if (panel_shown_ == 3) {
+        side_->addChild(text("Mark Up", 15, kBright));
+        constexpr Color kOn{0.18f, 0.44f, 0.84f, 1.0f};
+        std::vector<std::shared_ptr<Widget>> first, second;
+        for (int i = 0; i < 5; ++i) {
+            auto b = button(kTools[i].name, nullptr, [this, i] { tool(i); });
+            if (i == tool_) b->setBackgroundColor(kOn);
+            (i < 3 ? first : second).push_back(b);
+        }
+        second.push_back(button("Crop…", nullptr, [this] { panel(2); crop(true); }));
+        side_->addChild(row(first));
+        side_->addChild(row(second));
+        side_->addChild(text(tool_ < 0 ? "" : kTools[tool_].how, 12, kDim));
+        if (tool_ >= 0 && kTools[tool_].kind != Kind::Blur) {
+            auto inks = std::make_shared<FlexRow>();
+            inks->setGap(6);
+            inks->setKeepColors(true);
+            for (size_t i = 0; i < std::size(kInks); ++i) {
+                const uint32_t c = kInks[i];
+                auto dot = std::make_shared<ContainerWidget>(20.0f, 20.0f);
+                dot->setBorderRadius(10);
+                dot->setBackgroundColor(Color{static_cast<float>(c >> 16) / 255, static_cast<float>(c >> 8 & 255) / 255, static_cast<float>(c & 255) / 255, 1});
+                auto b = std::make_shared<ButtonWidget>(dot, [this, i] { colour_ = i; tool(tool_); });
+                b->setFixedSize(28, 28);
+                b->setPadding(4);
+                b->setBorderRadius(14);
+                b->setBackgroundColor(i == colour_ ? Color{1, 1, 1, 0.75f} : Color{0, 0, 0, 0});
+                b->setAccessibilityLabel(std::string(kInkNames[i]) + (i == colour_ ? ", chosen" : ""));
+                inks->addChild(b);
+            }
+            side_->addChild(inks);
+            side_->addChild(std::make_shared<SegmentedControlWidget>(kTools[tool_].kind == Kind::Text ? std::vector<std::string>{"Small", "Medium", "Large"} : std::vector<std::string>{"Thin", "Medium", "Thick"},
+                                                                     width_, [this](int i) { width_ = std::clamp(i, 0, 2); tool(tool_); }, 76.0f));
+        }
+        side_->addChild(row({undo_, redo_}));
+        side_->addChild(std::make_shared<DividerWidget>());
+        side_->addChild(row({button("Copy", "Copy the picture", [this] { copy(); }), button("Save a Copy…", nullptr, [this] { saveCopy(); })}));
+        side_->addChild(text("The picture itself stays as it is.", 12, kDim));
+        return;
+    }
     side_->addChild(text("Edit", 15, kBright));
     side_->addChild(row({button("⟲", "Turn to the left", [this] { add({Kind::TurnLeft}); }), button("⟳", "Turn to the right", [this] { add({Kind::TurnRight}); })}));
     side_->addChild(row({button("Flip ↔", "Flip left and right", [this] { add({Kind::FlipAcross}); }), button("Flip ↕", "Flip upside down", [this] { add({Kind::FlipDown}); })}));
@@ -645,6 +806,8 @@ bool App::key(const InputMessage& m) {
     if (m.modifiers_ & 2u) {
         switch (k) {
         case 24: openPicked(""); return true;                                  // O
+        case 46: copy(); return true;                                          // C, V
+        case 47: paste(); return true;
         case 31: if (edits_.now().none()) return true; if (shift || replace_->isDisabled()) saveCopy(); else replace(); return true;   // S
         case 44: if (shift) redo(); else undo(); return true;                  // Z
         case 21: redo(); return true;                                          // Y
@@ -669,10 +832,12 @@ bool App::key(const InputMessage& m) {
     case 19: add({shift ? Kind::TurnLeft : Kind::TurnRight}); return true;     // R
     case 18: panel(panel_shown_ == 2 ? 0 : 2); return true;                    // E
     case 23: panel(panel_shown_ == 1 ? 0 : 1); return true;                    // I
+    case 50: panel(panel_shown_ == 3 ? 0 : 3); return true;                    // M
     case 46: if (panel_shown_ != 2) panel(2); crop(true); return true;         // C
     case 33: case 87: XApplication::setFullscreen(!XApplication::isFullscreen()); return true;   // F, F11
     case 1:
         if (slides_) { slideshow(false); return true; }
+        if (panel_shown_ == 3) { panel(0); return true; }
         if (XApplication::isFullscreen()) { XApplication::setFullscreen(false); return true; }
         return false;
     default: return false;
@@ -721,6 +886,7 @@ void App::frame() {
     note_box_->setMargin(full ? 24 : kBarH + 16, body_->children().size() == 2 ? kPanelW + 20 : 24, 0, 0);
     full_->setText(full ? "Leave" : "Full Screen");
     edit_->setText(panel_shown_ == 2 ? "Done" : "Edit");
+    mark_->setText(panel_shown_ == 3 ? "Done" : "Mark Up");
     if (const bool room = w >= 1080; room == title_box_->children().empty()) {
         if (room) { title_box_->addChild(title_); title_box_->addChild(count_); } else title_box_->clearChildren();
     }
@@ -741,6 +907,7 @@ std::shared_ptr<Widget> App::build() {
     view_->setFlexGrow(1);
     view_->on_zoom = [this] { tell(); };
     view_->on_twice = [this] { if (view_->fitted()) view_->actual(); else view_->fit(); tell(); };
+    view_->on_mark = [this](const picture::Step& s) { XApplication::post([this, s] { marked(s); }); };
     view_->on_swipe = [this](int by) { slideshow(false); step(by); };
     strip_ = std::make_shared<picture::Strip>();
     strip_->setStackAnchor(StackAnchor::BottomLeft);
@@ -757,6 +924,7 @@ std::shared_ptr<Widget> App::build() {
     slides_button_ = button("Slideshow", nullptr, [this] { slideshow(!slides_); });
     info_ = button("Info", nullptr, [this] { panel(panel_shown_ == 1 ? 0 : 1); });
     edit_ = button("Edit", nullptr, [this] { panel(panel_shown_ == 2 ? 0 : 2); });
+    mark_ = button("Mark Up", "Draw on the picture", [this] { panel(panel_shown_ == 3 ? 0 : 3); });
     full_ = button("Full Screen", nullptr, [] { XApplication::setFullscreen(!XApplication::isFullscreen()); });
     folder_button_ = button("See the Folder…", "Choose the folder your pictures are in, to go through it", [this] {
         if (bus_) MediaFolder::choose(*bus_, [this](MediaFolder::Got g) { haveFolder(std::move(g), true); });
@@ -766,7 +934,7 @@ std::shared_ptr<Widget> App::build() {
     bar_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
         button("Open…", nullptr, [this] { openPicked(""); }), folder_button_, button("Print", nullptr, [this] { print(); }), prev_, next_,
         button("−", "Smaller", [this] { view_->zoom(0.8f); XApplication::requestFrame(); }), percent_, button("+", "Larger", [this] { view_->zoom(1.25f); XApplication::requestFrame(); }),
-        title_box_, std::make_shared<Spacer>(0, 0, true), more_box_, edit_, full_});
+        title_box_, std::make_shared<Spacer>(0, 0, true), more_box_, mark_, edit_, full_});
     bar_->setGap(6);
     bar_->setPadding(6);
     bar_->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -822,7 +990,7 @@ std::shared_ptr<Widget> App::build() {
     return std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{body_, middle_box_, strip_, note_box_, bar_});
 }
 
-void App::start(XBusClient& bus, const std::string& first) {
+void App::start(XBusClient& bus, const std::string& first, bool to_mark) {
     bus_ = &bus;
     XApplication::setTitle("Image Viewer");
     XApplication::setOnFullscreen([this](bool) { moved_ = Clock::now(); fillPanel(); XApplication::wakeIn(2600); });
@@ -874,6 +1042,7 @@ void App::start(XBusClient& bus, const std::string& first) {
         load(opened, path);
         if (mine) fd_ = opened;
         if (*all) listFolder(all, dir);
+        if (to_mark) panel(3);
     }
     MediaFolder::open(bus, [this, alone = first.empty()](MediaFolder::Got g) {
         folder_ = std::move(g.fd);
@@ -894,7 +1063,11 @@ int main(int argc, char** argv) {
         if (a == "--open") { if (i + 1 < argc) first = argv[i + 1]; break; }
         if (!a.empty() && a[0] != '-') { first = a; break; }
     }
+    // (From a picture of the screen: to draw on it at once.)
+    constexpr std::string_view kToMark = "markup:";
+    const bool to_mark = first.starts_with(kToMark);
+    if (to_mark) first.erase(0, kToMark.size());
     static App app;
     auto root = app.build();
-    return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false, [first](XBusClient& bus) { app.start(bus, first); });
+    return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false, [first, to_mark](XBusClient& bus) { app.start(bus, first, to_mark); });
 }

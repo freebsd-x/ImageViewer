@@ -10,6 +10,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,12 @@ public:
     [[nodiscard]] bool cropping() const noexcept { return cropping_; }
     [[nodiscard]] const Frame& frame() const noexcept { return frame_; }
 
+    // Marks drawn over it with the pointer, like `like` (its kind, colour and width); none:
+    // the pointer moves the picture again. on_mark gets each when it's done.
+    void mark(std::optional<Step> like);
+    [[nodiscard]] bool marking() const noexcept { return like_.has_value(); }
+    std::function<void(const Step&)> on_mark;
+
     std::function<void()> on_zoom, on_frame, on_twice;
     std::function<void(int by)> on_swipe;                     // the next, or the one before
     float clear_bottom = 0;
@@ -60,6 +67,7 @@ private:
     bool cropping_ = false;
     Frame frame_;
     double ratio_ = 0;
+    std::optional<Step> like_, drawn_;                        // drawn_: the one being made
 };
 
 class Strip : public fbx::xkit::Widget {

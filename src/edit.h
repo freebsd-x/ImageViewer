@@ -3,6 +3,7 @@
 // kept and made again from the original, small for the window and whole for the file.
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace picture {
@@ -14,9 +15,15 @@ struct Image {
 };
 
 struct Step {
-    enum class Kind : uint8_t { TurnRight, TurnLeft, FlipAcross, FlipDown, Crop, Resize } kind;
-    double x = 0, y = 0, w = 1, h = 1;    // Crop: the part kept, of the whole
+    enum class Kind : uint8_t { TurnRight, TurnLeft, FlipAcross, FlipDown, Crop, Resize, Arrow, Box, Pen, Text, Blur } kind;
+    double x = 0, y = 0, w = 1, h = 1;    // Crop: the part kept, of the whole; Blur: where; Text: its corner
     uint32_t to_w = 0, to_h = 0;          // Resize: in the file's pixels
+    // Arrow: from and to; Box: two corners; Pen: the line. Parts of the whole.
+    struct Point { double x, y; bool operator==(const Point&) const = default; };
+    std::vector<Point> points = {};
+    uint32_t colour = 0;                  // 0xRRGGBB
+    double thick = 0;                     // of its longer side
+    std::shared_ptr<const Image> text = nullptr;   // drawn already, in the whole one's pixels
     bool operator==(const Step&) const = default;
 };
 
@@ -36,6 +43,9 @@ struct Edits {
 struct Size { uint32_t w = 0, h = 0; bool operator==(const Size&) const = default; };
 // How large it is after the steps.
 [[nodiscard]] Size sizeAfter(Size original, const std::vector<Step>& steps) noexcept;
+
+// The lines an arrow, a box or the pen is made of, in a picture `w` × `h` large.
+[[nodiscard]] std::vector<std::vector<Step::Point>> linesOf(const Step& s, double w, double h);
 
 // The steps made to `from`, which is the original or a smaller copy of it. (A copy
 // gets the new shape, as large as it has pixels for.)

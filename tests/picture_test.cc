@@ -4,9 +4,12 @@
 #include "../src/details.h"
 #include "../src/edit.h"
 #include "../src/save.h"
+#include "../src/words.h"
 
 #include "xkit/media_file.h"
+#include "xrender/font_manager.h"
 
+#include <array>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/mman.h>
@@ -255,4 +258,64 @@ TEST(Moving, AllItsPictures) {
     ASSERT_TRUE(fbx::xkit::decodeMovingImageFd(fd, "a.gif", frames, w, h, error, 2048, 17));   // room for one
     EXPECT_EQ(frames.size(), 1u);
     ::close(fd);
+}
+
+// ── Marks ──
+
+static std::array<int, 3> rgb(const Image& i, uint32_t x, uint32_t y) { const uint8_t* p = &i.rgba[(y * i.w + x) * 4]; return {p[0], p[1], p[2]}; }
+static Step line(Kind k, std::vector<Step::Point> p, uint32_t colour = 0xFF0000) { Step s{k}; s.points = std::move(p); s.colour = colour; s.thick = 0.02; return s; }
+constexpr std::array<int, 3> kRed{255, 0, 0}, kGrey{90, 90, 90};
+
+TEST(Marks, AreWhereTheyWereDrawn) {
+    const Image i = plain(400, 200, 90, 90, 90);
+    const Image box = apply(i, {400, 200}, {line(Kind::Box, {{0.25, 0.25}, {0.75, 0.75}})});
+    EXPECT_EQ(rgb(box, 100, 100), kRed);          // its left side, 8 pixels wide
+    EXPECT_EQ(rgb(box, 103, 100), kRed);
+    EXPECT_EQ(rgb(box, 110, 100), kGrey);
+    EXPECT_EQ(rgb(box, 200, 100), kGrey);         // nothing inside
+    const Image arrow = apply(i, {400, 200}, {line(Kind::Arrow, {{0.1, 0.5}, {0.9, 0.5}})});
+    EXPECT_EQ(rgb(arrow, 60, 100), kRed);
+    EXPECT_EQ(rgb(arrow, 60, 115), kGrey);
+    EXPECT_EQ(rgb(arrow, 335, 114), kRed);        // its head
+    const Image dot = apply(i, {400, 200}, {line(Kind::Pen, {{0.5, 0.5}})});
+    EXPECT_EQ(rgb(dot, 200, 100), kRed);
+    EXPECT_EQ(rgb(dot, 207, 100), kGrey);
+    // Off its edge, or nothing at all, is no trouble.
+    (void)apply(i, {400, 200}, {line(Kind::Pen, {{-3, -3}, {9, 9}}), line(Kind::Arrow, {{0.5, 0.5}, {0.5, 0.5}}), line(Kind::Pen, {}), {Kind::Text}, {Kind::Blur, 1, 1, 0, 0}});
+}
+
+// The small one in the window and the whole one saved show the same.
+TEST(Marks, ASmallCopyHasThemToo) {
+    const Image whole = plain(4000, 2000, 90, 90, 90), small = plain(400, 200, 90, 90, 90);
+    const std::vector<Step> s{line(Kind::Box, {{0.25, 0.25}, {0.75, 0.75}}), {Kind::Crop, 0, 0, 0.5, 1}, line(Kind::Pen, {{0.1, 0.1}, {0.1, 0.9}}, 0x00FF00)};
+    const Image a = apply(whole, {4000, 2000}, s), b = apply(small, {4000, 2000}, s);
+    for (const auto [x, y] : {std::pair(20u, 100u), {100u, 100u}, {150u, 100u}, {150u, 50u}}) EXPECT_EQ(rgb(a, x * 10, y * 10), rgb(b, x, y)) << x << ',' << y;
+}
+
+TEST(Marks, BlurLeavesNothingToRead) {
+    Image i = plain(900, 300, 255, 255, 255);
+    for (uint32_t y = 0; y < 300; ++y) for (uint32_t x = 0; x < 900; x += 2) for (int c = 0; c < 3; ++c) i.rgba[(y * 900 + x) * 4 + static_cast<size_t>(c)] = 0;   // fine stripes
+    const Image b = apply(i, {900, 300}, {{Kind::Blur, 0.25, 0.25, 0.5, 0.5}});
+    for (uint32_t x = 260; x < 640; ++x) {
+        EXPECT_GT(rgb(b, x, 150)[0], 80);
+        EXPECT_LT(rgb(b, x, 150)[0], 175);
+    }
+    EXPECT_EQ(rgb(b, 100, 150)[0], 0);           // beside it, as before
+}
+
+TEST(Marks, Words) {
+    fbx::xrender::FontManager::init();
+    const Image w = words("Hello 안녕", 60, 0x2F6FED);
+    ASSERT_FALSE(w.empty());
+    EXPECT_GT(w.w, 200u);
+    size_t seen = 0;
+    for (size_t i = 3; i < w.rgba.size(); i += 4) seen += w.rgba[i] > 200;
+    EXPECT_GT(seen, 1500u);
+    EXPECT_LT(seen, w.rgba.size() / 8);
+    EXPECT_TRUE(words("  ", 60, 0).empty());
+    Step s{Kind::Text, 0.5, 0.5};
+    s.text = std::make_shared<Image>(w);
+    const Image a = apply(plain(800, 400, 255, 255, 255), {800, 400}, {s});
+    EXPECT_EQ(rgb(a, 100, 100), (std::array<int, 3>{255, 255, 255}));
+    EXPECT_NE(a.rgba, plain(800, 400, 255, 255, 255).rgba);
 }
