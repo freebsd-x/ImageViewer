@@ -17,6 +17,7 @@
 #include "xkit/xbus_client.h"
 #include "xkit/file_dialog.h"
 #include "xkit/media_file.h"
+#include "xkit/print.h"
 #include "xrender/svg_engine.h"
 #include "shared/protocol.h"
 #include <memory>
@@ -657,8 +658,23 @@ int main(int argc, char** argv) {
         std::make_shared<TextWidget>(" Open… ", 12.0f), []() { pick_image(""); });
     open_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
 
+    // (A copy: the next picture may be on the screen by the time it's printed.)
+    static auto print_picture = []() {
+        if (picture->pixels.empty()) return;
+        auto shown = std::make_shared<const std::vector<uint8_t>>(picture->pixels);
+        Print::document(basename(loaded_path), {.pages = 1}, [shown, name = basename(loaded_path), w = picture->w, h = picture->h]
+                        (const Print::Job& job, std::string& error) {
+            return picturePdf(name, shown->data(), static_cast<uint32_t>(w), static_cast<uint32_t>(h), job.paper, error);
+        });
+    };
+    auto print_btn = std::make_shared<ButtonWidget>(
+        std::make_shared<TextWidget>(" Print ", 12.0f), []() { print_picture(); });
+    print_btn->setBackgroundColor(Color{0.18f, 0.18f, 0.20f, 1.0f});
+
     auto toolbar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
         open_btn,
+        std::make_shared<Spacer>(4, 0),
+        print_btn,
         std::make_shared<Spacer>(8, 0),
         prev_btn,
         std::make_shared<Spacer>(4, 0),
@@ -737,6 +753,11 @@ int main(int argc, char** argv) {
                              /*is_shell=*/false,
         [preload](XBusClient& xbus) {
             XApplication::setTitle("Image Viewer");
+            XApplication::setOnShortcut([](const InputMessage& e) {
+                if (!Print::isShortcut(static_cast<int>(e.type_), e.value_a_, e.value_b_, static_cast<int>(e.modifiers_))) return false;
+                print_picture();
+                return true;
+            });
 
             // Register as MIME handler for common image types
             auto reg_mime = [&](const char* mime) {
