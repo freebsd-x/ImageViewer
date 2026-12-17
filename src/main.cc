@@ -994,12 +994,6 @@ void App::start(XBusClient& bus, const std::string& first, bool to_mark) {
     bus_ = &bus;
     XApplication::setTitle("Image Viewer");
     XApplication::setOnFullscreen([this](bool) { moved_ = Clock::now(); fillPanel(); XApplication::wakeIn(2600); });
-    for (const char* mime : {"image/*", "image/jpeg", "image/png", "image/gif", "image/webp"}) {
-        MimeSetDefaultRequest req{};
-        std::strncpy(req.mime_type_, mime, sizeof(req.mime_type_) - 1);
-        std::strncpy(req.app_id_, "com.freebsdx.imageviewer", sizeof(req.app_id_) - 1);
-        bus.Call("com.freebsdx.MIME", static_cast<uint32_t>(MimeOpcode::SetDefaultHandler), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, nullptr);
-    }
     bus.OnBroadcast([this](const XBusMessage& m) {
         if (!MediaFolder::isRevoked(m)) return;
         // What's open stays, being open; its neighbours go.
