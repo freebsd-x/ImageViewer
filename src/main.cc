@@ -11,6 +11,7 @@
 #include "save.h"
 #include "view.h"
 #include "words.h"
+#include "shared/icons.h"
 
 #include "shared/protocol.h"
 #include "xkit/app_settings.h"
@@ -758,8 +759,8 @@ void App::fillPanel() {
         return;
     }
     side_->addChild(text("Edit", 15, kBright));
-    side_->addChild(row({button("⟲", "Turn to the left", [this] { add({Kind::TurnLeft}); }), button("⟳", "Turn to the right", [this] { add({Kind::TurnRight}); })}));
-    side_->addChild(row({button("Flip ↔", "Flip left and right", [this] { add({Kind::FlipAcross}); }), button("Flip ↕", "Flip upside down", [this] { add({Kind::FlipDown}); })}));
+    side_->addChild(row({button(ICON_ROTATE_LEFT, "Turn to the left", [this] { add({Kind::TurnLeft}); }), button(ICON_ROTATE_RIGHT, "Turn to the right", [this] { add({Kind::TurnRight}); })}));
+    side_->addChild(row({button("Flip " ICON_FLIP_ACROSS, "Flip left and right", [this] { add({Kind::FlipAcross}); }), button("Flip " ICON_FLIP_OVER, "Flip upside down", [this] { add({Kind::FlipDown}); })}));
     side_->addChild(row({button("Crop…", nullptr, [this] { crop(true); }), button("Resize…", nullptr, [this] { askSize(); })}));
     static constexpr const char* kNames[] = {"Brightness", "Contrast", "Colour", "Warmth"};
     for (size_t i = 0; i < 4; ++i) {
@@ -918,8 +919,8 @@ std::shared_ptr<Widget> App::build() {
     title_box_ = std::make_shared<FlexRow>();
     title_box_->setGap(10);
     title_box_->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    prev_ = button("◀", "The picture before this one", [this] { slideshow(false); step(-1); });
-    next_ = button("▶", "The next picture", [this] { slideshow(false); step(1); });
+    prev_ = button(ICON_CHEVRON_LEFT, "The picture before this one", [this] { slideshow(false); step(-1); });
+    next_ = button(ICON_PLAY, "The next picture", [this] { slideshow(false); step(1); });
     percent_ = button("—", "Size. Press for all of it, or a pixel for a pixel", [this] { if (view_->fitted()) view_->actual(); else view_->fit(); tell(); });
     slides_button_ = button("Slideshow", nullptr, [this] { slideshow(!slides_); });
     info_ = button("Info", nullptr, [this] { panel(panel_shown_ == 1 ? 0 : 1); });
