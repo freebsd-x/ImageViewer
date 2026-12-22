@@ -16,6 +16,7 @@
 #include "shared/protocol.h"
 #include "xkit/app_settings.h"
 #include "xkit/application.h"
+#include "xkit/translator.h"
 #include "xkit/clipboard.h"
 #include "xkit/dialog.h"
 #include "xkit/file_dialog.h"
@@ -133,7 +134,7 @@ private:
     void tell();
     bool key(const InputMessage& m);
     void frame();
-    void note(const std::string& text) { note_->setText(text); note_until_ = Clock::now() + std::chrono::seconds(4); XApplication::requestFrame(); XApplication::wakeIn(4100); }
+    void note(const std::string& text) { note_->setText(fbx::xkit::tr(text)); note_until_ = Clock::now() + std::chrono::seconds(4); XApplication::requestFrame(); XApplication::wakeIn(4100); }
 
     XBusClient* bus_ = nullptr;
     picture::Loader loader_{[](std::function<void()> f) { XApplication::post(std::move(f)); }};
@@ -186,7 +187,7 @@ private:
 
 void App::leave(std::function<void()> then) {
     if (!edits_.unsaved()) return then();
-    Dialog::show("Save the changes to " + nameOf(path_) + "?", "They're lost if you don't save them.", {
+    Dialog::show(fbx::xkit::trf("Save the changes to {0}?", {nameOf(path_)}), "They're lost if you don't save them.", {
         {"Don't Save", [this, then] { edits_.clear(); then(); }},
         {"Cancel", nullptr},
         {"Save a Copy…", [this, then] { saveCopy(then); }, true},
@@ -195,9 +196,9 @@ void App::leave(std::function<void()> then) {
 
 void App::openPicked(const std::string& dir) {
     if (!bus_) return;
-    XFileDialog::pickToOpen(*bus_, "Open Picture", dir, [this](XFileDialog::Picked p) {
+    XFileDialog::pickToOpen(*bus_, fbx::xkit::tr("Open Picture"), dir, [this](XFileDialog::Picked p) {
         if (p.cancelled) return;
-        if (!p.fd) return note("Couldn't open that file: " + p.error);
+        if (!p.fd) return note(fbx::xkit::trf("Couldn't open that file: {0}", {p.error}));
         auto fd = std::make_shared<UniqueFd>(std::move(p.fd));
         leave([this, fd, path = p.path] { openFd(std::move(*fd), path); });
     });
@@ -214,7 +215,7 @@ void App::openHere(size_t which) {
     if (which >= names_.size() || !here_) return;
     const std::string path = here_name_ + "/" + names_[which];
     auto fd = std::make_shared<UniqueFd>(::openat(here_->get(), names_[which].c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    if (!*fd) return note("Couldn't open " + names_[which]);
+    if (!*fd) return note(fbx::xkit::trf("Couldn't open {0}", {names_[which]}));
     fd_ = nullptr;                                  // (this one is for reading only)
     at_ = which;
     strip_->setCurrent(which);
@@ -260,7 +261,7 @@ void App::loaded(picture::Loaded l) {
     if (panel_shown_ == 3) tool(std::max(0, tool_));
     fillPanel();
     tell();
-    XApplication::setTitle("Image Viewer — " + nameOf(path_));
+    XApplication::setTitle(fbx::xkit::tr("Image Viewer") + " — " + nameOf(path_));
 }
 
 void App::step(int by) {
@@ -273,7 +274,7 @@ void App::slideshow(bool on) {
     on = on && names_.size() > 1;
     slides_ = on;
     next_slide_ = Clock::now() + std::chrono::seconds(4);
-    slides_button_->setText(on ? "Stop" : "Slideshow");
+    slides_button_->setText(fbx::xkit::tr(on ? "Stop" : "Slideshow"));
     if (on) { panel(0); XApplication::wakeIn(4000); }
 }
 
@@ -284,7 +285,7 @@ void App::haveFolder(MediaFolder::Got got, bool asked) {
     if (!got.fd) { if (asked && !got.error.empty()) note(got.error); return tell(); }
     folder_ = std::move(got.fd);
     folder_name_ = got.folder;
-    if (asked && !path_.empty() && !path_.starts_with(folder_name_ + "/")) note(nameOf(path_) + " isn't in that folder");
+    if (asked && !path_.empty() && !path_.starts_with(folder_name_ + "/")) note(fbx::xkit::trf("{0} isn't in that folder", {nameOf(path_)}));
     lookAround();
 }
 
@@ -428,12 +429,12 @@ void App::marked(const picture::Step& s) {
 void App::askWords(picture::Step s) {
     auto id = std::make_shared<uint64_t>(0);
     auto field = std::make_shared<TextInputWidget>("");
-    field->setPlaceholder("Words");
+    field->setPlaceholder(fbx::xkit::tr("Words"));
     field->setFixedSize(320, 36);
     field->setPadding(8);
     field->setBorderRadius(6);
     field->setBackgroundColor(Color{0.25f, 0.25f, 0.28f, 1.0f});
-    field->setAccessibilityLabel("The words to put there");
+    field->setAccessibilityLabel(fbx::xkit::tr("The words to put there"));
     const std::weak_ptr<TextInputWidget> in = field;
     const auto go = [this, id, in, at = s] {
         picture::Step s = at;
@@ -450,8 +451,8 @@ void App::askWords(picture::Step s) {
         add(s);
     };
     field->setOnSubmit([go](const std::string&) { go(); });
-    auto no = std::make_shared<ButtonWidget>("Cancel", [id] { OverlayManager::instance().dismiss(*id); });
-    auto yes = std::make_shared<ButtonWidget>("Add", go);
+    auto no = std::make_shared<ButtonWidget>(fbx::xkit::tr("Cancel"), [id] { OverlayManager::instance().dismiss(*id); });
+    auto yes = std::make_shared<ButtonWidget>(fbx::xkit::tr("Add"), go);
     no->setPadding(9);
     yes->setPadding(9);
     auto buttons = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{std::make_shared<Spacer>(0, 0, true), no, yes});
@@ -475,7 +476,7 @@ void App::askWords(picture::Step s) {
 void App::copy() {
     if (!bus_ || frames_.empty() || writing_ || view_->cropping()) return;
     const auto have = [this](const std::string& png, const std::string& error) {
-        if (png.empty()) return note("Couldn't copy it: " + error);
+        if (png.empty()) return note(fbx::xkit::trf("Couldn't copy it: {0}", {fbx::xkit::tr(error)}));
         Clipboard::setPicture(*bus_, png);
         note("Copied");
     };
@@ -535,17 +536,17 @@ void App::askSize() {
     };
     w->setOnSubmit([go](const std::string&) { go(); });
     h->setOnSubmit([go](const std::string&) { go(); });
-    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(s, size); t->setColor(c); return t; };
+    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size); t->setColor(c); return t; };
     auto sizes = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{w, text("×", 15, kDim), h, text("pixels", 13, kDim)});
     sizes->setGap(10);
     sizes->setCrossAxisAlignment(CrossAxisAlignment::Center);
     auto keeps = std::make_shared<SwitchWidget>(true, [keep](bool on) { *keep = on; });
-    keeps->setAccessibilityLabel("Keep its shape");
+    keeps->setAccessibilityLabel(fbx::xkit::tr("Keep its shape"));
     auto shape = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{keeps, text("Keep its shape", 13, kBright)});
     shape->setGap(10);
     shape->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    auto no = std::make_shared<ButtonWidget>("Cancel", [id] { OverlayManager::instance().dismiss(*id); });
-    auto yes = std::make_shared<ButtonWidget>("Resize", go);
+    auto no = std::make_shared<ButtonWidget>(fbx::xkit::tr("Cancel"), [id] { OverlayManager::instance().dismiss(*id); });
+    auto yes = std::make_shared<ButtonWidget>(fbx::xkit::tr("Resize"), go);
     no->setPadding(9);
     yes->setPadding(9);
     auto buttons = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{std::make_shared<Spacer>(0, 0, true), no, yes});
@@ -575,13 +576,13 @@ void App::saveCopy(std::function<void()> then) {
     const std::string suggested = name.substr(0, dot) + " edited" + (own == picture::Format::None ? ".png" : name.substr(dot));
     std::string start = folderOf(path_).starts_with('/') ? folderOf(path_) + "//" + suggested : suggested;
     if (start.size() >= sizeof(FileChooserRequest::initial_path_)) start = suggested;
-    XFileDialog::pickToSave(*bus_, "Save a Copy", start, [this, own, then](XFileDialog::Picked p) {
+    XFileDialog::pickToSave(*bus_, fbx::xkit::tr("Save a Copy"), start, [this, own, then](XFileDialog::Picked p) {
         if (p.cancelled) return;
-        if (!p.fd) return note("Couldn't save there: " + p.error);
+        if (!p.fd) return note(fbx::xkit::trf("Couldn't save there: {0}", {p.error}));
         picture::Format as = picture::formatOf(p.path);
         if (as == picture::Format::None) {
             as = own == picture::Format::None ? picture::Format::Png : own;
-            note(std::string("Names end in .jpg, .png or .webp: saved as ") + (as == picture::Format::Jpeg ? "JPEG" : as == picture::Format::Png ? "PNG" : "WebP"));
+            note(fbx::xkit::trf("Names end in .jpg, .png or .webp: saved as {0}", {as == picture::Format::Jpeg ? "JPEG" : as == picture::Format::Png ? "PNG" : "WebP"}));
         }
         write(std::move(p.fd), p.path, as, p.path == path_, then);
     });
@@ -591,7 +592,7 @@ void App::replace() {
     if (!fd_ || !*fd_ || !file_ || writing_ || view_->cropping() || edits_.now().none()) return;
     const picture::Format as = picture::formatOf(path_);
     if (as == picture::Format::None) return;
-    Dialog::show("Replace " + nameOf(path_) + "?", "The picture as it was can't be got back. Save a Copy keeps both.", {
+    Dialog::show(fbx::xkit::trf("Replace {0}?", {nameOf(path_)}), "The picture as it was can't be got back. Save a Copy keeps both.", {
         {"Cancel", nullptr},
         {"Replace", [this, as] {
             UniqueFd mine(::fcntl(fd_->get(), F_DUPFD_CLOEXEC, 0));
@@ -621,18 +622,18 @@ void App::write(UniqueFd fd, const std::string& path, picture::Format as, bool s
         std::string error;
         const std::string bytes = picture::encoded(i, as, error);
         writing_ = false;
-        if (bytes.empty() || !putAll(to->get(), bytes)) note("Couldn't save it: " + (error.empty() ? std::string(std::strerror(errno)) : error));
-        else { edits_.saved(); note("Saved as " + nameOf(path)); if (then) then(); }
+        if (bytes.empty() || !putAll(to->get(), bytes)) note(fbx::xkit::trf("Couldn't save it: {0}", {error.empty() ? std::string(std::strerror(errno)) : fbx::xkit::tr(error)}));
+        else { edits_.saved(); note(fbx::xkit::trf("Saved as {0}", {nameOf(path)})); if (then) then(); }
         return tell();
     }
     loader_.save(file_, nameOf(path_), edits_.now(), as, [this, to, path, same_file, then, was = file_](std::string bytes, std::string error) {
         writing_ = false;
-        if (bytes.empty()) { note("Couldn't save it: " + error); return tell(); }
+        if (bytes.empty()) { note(fbx::xkit::trf("Couldn't save it: {0}", {fbx::xkit::tr(error)})); return tell(); }
         if (!putAll(to->get(), bytes)) {
             const std::string why = std::strerror(errno);
             // (The disk is full, say: what was in the file goes back.)
             const bool back = same_file && putAll(to->get(), *was);
-            note("Couldn't save it: " + why + (back ? ". The picture is as it was." : ""));
+            note(fbx::xkit::trf(back ? "Couldn't save it: {0}. The picture is as it was." : "Couldn't save it: {0}", {why}));
             return tell();
         }
         edits_.saved();
@@ -681,7 +682,7 @@ void App::fillPanel() {
     }
     side_->clearChildren();
     if (!shown) return;
-    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(s, size); t->setColor(c); return t; };
+    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size); t->setColor(c); return t; };
     if (panel_shown_ == 1) {
         side_->addChild(text("About This Picture", 15, kBright));
         const auto line = [&](const char* what, const std::string& is) {
@@ -693,9 +694,9 @@ void App::fillPanel() {
         if (path_.empty()) return;
         const picture::Details d = file_ ? picture::detailsOf(*file_) : picture::Details{};
         line("Name", nameOf(path_));
-        if (whole_.w) line("Size", std::format("{} × {} pixels", whole_.w, whole_.h));
+        if (whole_.w) line("Size", fbx::xkit::trf("{0} × {1} pixels", {std::to_string(whole_.w), std::to_string(whole_.h)}));
         if (file_) line("File", sizeText(file_->size()));
-        if (frames_.size() > 1) line("Pictures", std::format("{}, moving", frames_.size()));
+        if (frames_.size() > 1) line("Pictures", fbx::xkit::trf("{0}, moving", {std::to_string(frames_.size())}));
         line("Taken", d.taken);
         line("Camera", d.model.starts_with(d.make) || d.model.empty() ? (d.model.empty() ? d.make : d.model) : d.make + " " + d.model);
         line("Exposure", d.exposure);
@@ -705,9 +706,9 @@ void App::fillPanel() {
         return;
     }
     const auto button = [](const char* label, const char* name, std::function<void()> press) {
-        auto b = std::make_shared<ButtonWidget>(label, std::move(press));
+        auto b = std::make_shared<ButtonWidget>(fbx::xkit::tr(label), std::move(press));
         b->setPadding(9);
-        if (name) b->setAccessibilityLabel(name);
+        if (name) b->setAccessibilityLabel(fbx::xkit::tr(name));
         return b;
     };
     const auto row = [](std::vector<std::shared_ptr<Widget>> w) { for (const auto& b : w) b->setFlexGrow(1); auto r = std::make_shared<FlexRow>(std::move(w)); r->setGap(8); return r; };
@@ -745,11 +746,11 @@ void App::fillPanel() {
                 b->setPadding(4);
                 b->setBorderRadius(14);
                 b->setBackgroundColor(i == colour_ ? Color{1, 1, 1, 0.75f} : Color{0, 0, 0, 0});
-                b->setAccessibilityLabel(std::string(kInkNames[i]) + (i == colour_ ? ", chosen" : ""));
+                b->setAccessibilityLabel(i == colour_ ? fbx::xkit::trf("{0}, chosen", {fbx::xkit::tr(kInkNames[i])}) : fbx::xkit::tr(kInkNames[i]));
                 inks->addChild(b);
             }
             side_->addChild(inks);
-            side_->addChild(std::make_shared<SegmentedControlWidget>(kTools[tool_].kind == Kind::Text ? std::vector<std::string>{"Small", "Medium", "Large"} : std::vector<std::string>{"Thin", "Medium", "Thick"},
+            side_->addChild(std::make_shared<SegmentedControlWidget>(kTools[tool_].kind == Kind::Text ? std::vector<std::string>{fbx::xkit::tr("Small"), fbx::xkit::tr("Medium"), fbx::xkit::tr("Large")} : std::vector<std::string>{fbx::xkit::tr("Thin"), fbx::xkit::tr("Medium"), fbx::xkit::tr("Thick")},
                                                                      width_, [this](int i) { width_ = std::clamp(i, 0, 2); tool(tool_); }, 76.0f));
         }
         side_->addChild(row({undo_, redo_}));
@@ -760,7 +761,7 @@ void App::fillPanel() {
     }
     side_->addChild(text("Edit", 15, kBright));
     side_->addChild(row({button(ICON_ROTATE_LEFT, "Turn to the left", [this] { add({Kind::TurnLeft}); }), button(ICON_ROTATE_RIGHT, "Turn to the right", [this] { add({Kind::TurnRight}); })}));
-    side_->addChild(row({button("Flip " ICON_FLIP_ACROSS, "Flip left and right", [this] { add({Kind::FlipAcross}); }), button("Flip " ICON_FLIP_OVER, "Flip upside down", [this] { add({Kind::FlipDown}); })}));
+    side_->addChild(row({button((fbx::xkit::tr("Flip") + " " ICON_FLIP_ACROSS).c_str(), "Flip left and right", [this] { add({Kind::FlipAcross}); }), button((fbx::xkit::tr("Flip") + " " ICON_FLIP_OVER).c_str(), "Flip upside down", [this] { add({Kind::FlipDown}); })}));
     side_->addChild(row({button("Crop…", nullptr, [this] { crop(true); }), button("Resize…", nullptr, [this] { askSize(); })}));
     static constexpr const char* kNames[] = {"Brightness", "Contrast", "Colour", "Warmth"};
     for (size_t i = 0; i < 4; ++i) {
@@ -780,7 +781,7 @@ void App::fillPanel() {
 void App::tell() {
     const bool any = !frames_.empty();
     const size_t n = names_.size();
-    title_->setText(path_.empty() ? "No picture" : nameOf(path_) + (edits_.unsaved() ? " — edited" : ""));
+    title_->setText(path_.empty() ? fbx::xkit::tr("No picture") : edits_.unsaved() ? fbx::xkit::trf("{0} — edited", {nameOf(path_)}) : nameOf(path_));
     count_->setText(n > 0 && at_ < n && names_[at_] == nameOf(path_) ? std::format("{} / {}", at_ + 1, n) : "");
     percent_->setText(any ? std::format("{}%", view_->percent()) : "—");
     prev_->setDisabled(n < 2);
@@ -789,11 +790,11 @@ void App::tell() {
     undo_->setDisabled(!edits_.canUndo());
     redo_->setDisabled(!edits_.canRedo());
     replace_->setDisabled(!fd_ || edits_.now().none() || picture::formatOf(path_) == picture::Format::None || writing_ || frames_.size() > 1);
-    middle_->setText(any || loading_ ? "" : path_.empty() ? "Open a picture, or drop one here" : "Can't show " + nameOf(path_) + ": " + error_);
+    middle_->setText(any || loading_ ? "" : path_.empty() ? fbx::xkit::tr("Open a picture, or drop one here") : fbx::xkit::trf("Can't show {0}: {1}", {nameOf(path_), fbx::xkit::tr(error_)}));
     middle_->setColor(path_.empty() ? kDim : Color{0.95f, 0.60f, 0.55f, 1.0f});
     // Nothing is known of the folder the open one is in: say how it could be.
     middle_box_->setVisibility(!any && !loading_);
-    folder_button_->setText(folder_ ? "Change Folder…" : "See the Folder…");
+    folder_button_->setText(fbx::xkit::tr(folder_ ? "Change Folder…" : "See the Folder…"));
     XApplication::requestFrame();
 }
 
@@ -885,9 +886,9 @@ void App::frame() {
     side_->setFixedSize(kPanelW, 0);
     middle_box_->setFixedSize(width - (body_->children().size() == 2 ? kPanelW : 0), height);
     note_box_->setMargin(full ? 24 : kBarH + 16, body_->children().size() == 2 ? kPanelW + 20 : 24, 0, 0);
-    full_->setText(full ? "Leave" : "Full Screen");
-    edit_->setText(panel_shown_ == 2 ? "Done" : "Edit");
-    mark_->setText(panel_shown_ == 3 ? "Done" : "Mark Up");
+    full_->setText(fbx::xkit::tr(full ? "Leave" : "Full Screen"));
+    edit_->setText(fbx::xkit::tr(panel_shown_ == 2 ? "Done" : "Edit"));
+    mark_->setText(fbx::xkit::tr(panel_shown_ == 3 ? "Done" : "Mark Up"));
     if (const bool room = w >= 1080; room == title_box_->children().empty()) {
         if (room) { title_box_->addChild(title_); title_box_->addChild(count_); } else title_box_->clearChildren();
     }
@@ -897,11 +898,11 @@ void App::frame() {
 }
 
 std::shared_ptr<Widget> App::build() {
-    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(s, size); t->setColor(c); return t; };
+    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size); t->setColor(c); return t; };
     const auto button = [](const char* label, const char* name, std::function<void()> press) {
-        auto b = std::make_shared<ButtonWidget>(label, std::move(press));
+        auto b = std::make_shared<ButtonWidget>(fbx::xkit::tr(label), std::move(press));
         b->setPadding(8);
-        if (name) b->setAccessibilityLabel(name);   // (its symbol says nothing to a screen reader)
+        if (name) b->setAccessibilityLabel(fbx::xkit::tr(name));   // (its symbol says nothing to a screen reader)
         return b;
     };
     view_ = std::make_shared<picture::View>();
@@ -945,7 +946,7 @@ std::shared_ptr<Widget> App::build() {
     for (int i = 0; i < 4; ++i) {
         sliders_[i] = std::make_shared<SliderWidget>(0.0f, -1.0f, 1.0f);
         sliders_[i]->setFixedSize(0, 22);
-        sliders_[i]->setAccessibilityLabel(kNames[i]);
+        sliders_[i]->setAccessibilityLabel(fbx::xkit::tr(kNames[i]));
         sliders_[i]->setOnChanged([this, i](float v) { look(i, v); });
     }
     undo_ = button("Undo", nullptr, [this] { undo(); });
@@ -953,7 +954,7 @@ std::shared_ptr<Widget> App::build() {
     replace_ = button("Replace Original…", nullptr, [this] { replace(); });
     for (const auto& b : {undo_, redo_, replace_}) b->setPadding(9);
     static constexpr double kRatios[] = {0, 1, 4.0 / 3, 3.0 / 2, 16.0 / 9};
-    ratio_ = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{"Any", "1:1", "4:3", "3:2", "16:9"}, 0, [this](int i) {
+    ratio_ = std::make_shared<SegmentedControlWidget>(std::vector<std::string>{fbx::xkit::tr("Any"), "1:1", "4:3", "3:2", "16:9"}, 0, [this](int i) {
         double r = kRatios[std::clamp(i, 0, 4)];
         const picture::Size s = picture::sizeAfter(whole_, edits_.now().steps);
         if (r > 0 && s.h > s.w) r = 1 / r;          // (an upright picture gets an upright frame)
@@ -993,7 +994,7 @@ std::shared_ptr<Widget> App::build() {
 
 void App::start(XBusClient& bus, const std::string& first, bool to_mark) {
     bus_ = &bus;
-    XApplication::setTitle("Image Viewer");
+    XApplication::setTitle(fbx::xkit::tr("Image Viewer"));
     XApplication::setOnFullscreen([this](bool) { moved_ = Clock::now(); fillPanel(); XApplication::wakeIn(2600); });
     bus.OnBroadcast([this](const XBusMessage& m) {
         if (!MediaFolder::isRevoked(m)) return;
@@ -1025,7 +1026,7 @@ void App::start(XBusClient& bus, const std::string& first, bool to_mark) {
         UniqueFd fd(::open(first.c_str(), O_RDWR | O_CLOEXEC));
         const bool mine = static_cast<bool>(fd);
         if (!fd) fd = UniqueFd(::open(first.c_str(), O_RDONLY | O_CLOEXEC));
-        if (!fd) { note("Couldn't open " + nameOf(first)); tell(); return; }
+        if (!fd) { note(fbx::xkit::trf("Couldn't open {0}", {nameOf(first)})); tell(); return; }
         auto all = std::make_shared<UniqueFd>(::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (*all) {
             cap_rights_t rights;
