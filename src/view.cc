@@ -2,6 +2,7 @@
 
 #include "xkit/application.h"
 #include "xkit/theme.h"
+#include "xkit/translator.h"
 
 #include <algorithm>
 #include <chrono>
@@ -189,7 +190,7 @@ public:
     explicit ViewElement(std::shared_ptr<View> v) {
         renderNode_ = std::make_shared<RenderPicture>(v);
         renderNode_->setAccessibilityRole("Image");
-        renderNode_->setAccessibilityLabel("Picture");
+        renderNode_->setAccessibilityLabel(fbx::xkit::tr("Picture"));
         widget_ = std::move(v);
     }
     void mount(std::shared_ptr<Element> parent) noexcept override { parent_ = parent; renderNode_->setOwnerElement(shared_from_this()); }
@@ -441,7 +442,7 @@ public:
     explicit StripElement(std::shared_ptr<Strip> s) {
         renderNode_ = std::make_shared<RenderStrip>(s);
         renderNode_->setAccessibilityRole("List");
-        renderNode_->setAccessibilityLabel("Pictures in this folder");
+        renderNode_->setAccessibilityLabel(fbx::xkit::tr("Pictures in this folder"));
         renderNode_->setCursor(CursorShape::Pointer);
         widget_ = std::move(s);
     }
