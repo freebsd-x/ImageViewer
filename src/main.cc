@@ -54,7 +54,9 @@ using Kind = picture::Step::Kind;
 namespace {
 
 constexpr float kBarH = 44, kPanelW = 264;
-constexpr Color kBar{0.14f, 0.14f, 0.15f, 1.0f}, kPanel{0.13f, 0.13f, 0.14f, 1.0f}, kDim{0.7f, 0.7f, 0.7f, 1.0f}, kBright{0.95f, 0.95f, 0.95f, 1.0f};
+constexpr ThemeRole kBar = ThemeRole::Surface, kPanel = ThemeRole::Surface, kDim = ThemeRole::TextSecondary, kBright = ThemeRole::Text;
+// Where the picture is stays dark in either theme, as photos are best seen; so do the words on it.
+constexpr Color kOnPicture{0.7f, 0.7f, 0.7f, 1.0f}, kWrongOnPicture{0.95f, 0.60f, 0.55f, 1.0f};
 
 struct Tool { Kind kind; const char* name; const char* how; };
 constexpr Tool kTools[] = {{Kind::Arrow, "Arrow", "Drag to where it points."}, {Kind::Box, "Box", "Drag from corner to corner."}, {Kind::Pen, "Pen", "Draw."},
@@ -432,8 +434,8 @@ void App::askWords(picture::Step s) {
     field->setPlaceholder(fbx::xkit::tr("Words"));
     field->setFixedSize(320, 36);
     field->setPadding(8);
-    field->setBorderRadius(6);
-    field->setBackgroundColor(Color{0.25f, 0.25f, 0.28f, 1.0f});
+    field->setBorderRadius(radius::control);
+    field->setBackgroundColor(ThemeRole::Background);
     field->setAccessibilityLabel(fbx::xkit::tr("The words to put there"));
     const std::weak_ptr<TextInputWidget> in = field;
     const auto go = [this, id, in, at = s] {
@@ -462,8 +464,9 @@ void App::askWords(picture::Step s) {
     column->setGap(12);
     column->setPadding(16);
     column->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    column->setBackgroundColor(Color{0.17f, 0.17f, 0.19f, 1.0f});
-    column->setBorderRadius(10);
+    column->setBackgroundColor(ThemeRole::SurfaceRaised);
+    column->setRaised(true);
+    column->setBorderRadius(radius::card);
     OverlaySpec o;
     o.content = column;
     o.centered = true;
@@ -512,8 +515,8 @@ void App::askSize() {
         auto f = std::make_shared<TextInputWidget>(std::to_string(v));
         f->setFixedSize(110, 36);
         f->setPadding(8);
-        f->setBorderRadius(6);
-        f->setBackgroundColor(Color{0.25f, 0.25f, 0.28f, 1.0f});
+        f->setBorderRadius(radius::control);
+        f->setBackgroundColor(ThemeRole::Background);
         f->setAccessibilityLabel(name);
         return f;
     };
@@ -536,13 +539,13 @@ void App::askSize() {
     };
     w->setOnSubmit([go](const std::string&) { go(); });
     h->setOnSubmit([go](const std::string&) { go(); });
-    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size); t->setColor(c); return t; };
-    auto sizes = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{w, text("×", 15, kDim), h, text("pixels", 13, kDim)});
+    const auto text = [](const std::string& s, float size, ThemeRole c) { auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size); t->setColor(c); return t; };
+    auto sizes = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{w, text("×", textSize(TextRole::Subtitle), kDim), h, text("pixels", textSize(TextRole::Body), kDim)});
     sizes->setGap(10);
     sizes->setCrossAxisAlignment(CrossAxisAlignment::Center);
     auto keeps = std::make_shared<SwitchWidget>(true, [keep](bool on) { *keep = on; });
     keeps->setAccessibilityLabel(fbx::xkit::tr("Keep its shape"));
-    auto shape = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{keeps, text("Keep its shape", 13, kBright)});
+    auto shape = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{keeps, text("Keep its shape", textSize(TextRole::Body), kBright)});
     shape->setGap(10);
     shape->setCrossAxisAlignment(CrossAxisAlignment::Center);
     auto no = std::make_shared<ButtonWidget>(fbx::xkit::tr("Cancel"), [id] { OverlayManager::instance().dismiss(*id); });
@@ -551,13 +554,14 @@ void App::askSize() {
     yes->setPadding(9);
     auto buttons = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{std::make_shared<Spacer>(0, 0, true), no, yes});
     buttons->setGap(8);
-    auto column = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{text("Resize", 16, kBright), sizes, shape, buttons});
+    auto column = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{text("Resize", textSize(TextRole::Subtitle), kBright), sizes, shape, buttons});
     column->setFixedSize(380, 0);
     column->setGap(14);
     column->setPadding(18);
     column->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    column->setBackgroundColor(Color{0.17f, 0.17f, 0.19f, 1.0f});
-    column->setBorderRadius(10);
+    column->setBackgroundColor(ThemeRole::SurfaceRaised);
+    column->setRaised(true);
+    column->setBorderRadius(radius::card);
     OverlaySpec o;
     o.content = column;
     o.centered = true;
@@ -682,12 +686,12 @@ void App::fillPanel() {
     }
     side_->clearChildren();
     if (!shown) return;
-    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size); t->setColor(c); return t; };
+    const auto text = [](const std::string& s, float size, ThemeRole c) { auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size); t->setColor(c); return t; };
     if (panel_shown_ == 1) {
-        side_->addChild(text("About This Picture", 15, kBright));
+        side_->addChild(text("About This Picture", textSize(TextRole::Subtitle), kBright));
         const auto line = [&](const char* what, const std::string& is) {
             if (is.empty()) return;
-            auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{text(what, 11, kDim), text(is, 13, kBright)});
+            auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{text(what, textSize(TextRole::Caption), kDim), text(is, textSize(TextRole::Body), kBright)});
             c->setGap(2);
             side_->addChild(c);
         };
@@ -713,25 +717,24 @@ void App::fillPanel() {
     };
     const auto row = [](std::vector<std::shared_ptr<Widget>> w) { for (const auto& b : w) b->setFlexGrow(1); auto r = std::make_shared<FlexRow>(std::move(w)); r->setGap(8); return r; };
     if (view_->cropping()) {
-        side_->addChild(text("Crop", 15, kBright));
-        side_->addChild(text("Drag the frame's sides or corners.", 12, kDim));
+        side_->addChild(text("Crop", textSize(TextRole::Subtitle), kBright));
+        side_->addChild(text("Drag the frame's sides or corners.", textSize(TextRole::Body), kDim));
         side_->addChild(ratio_);
         side_->addChild(row({button("Cancel", nullptr, [this] { crop(false); }), button("Crop", "Crop to the frame", [this] { applyCrop(); })}));
         return;
     }
     if (panel_shown_ == 3) {
-        side_->addChild(text("Mark Up", 15, kBright));
-        constexpr Color kOn{0.18f, 0.44f, 0.84f, 1.0f};
+        side_->addChild(text("Mark Up", textSize(TextRole::Subtitle), kBright));
         std::vector<std::shared_ptr<Widget>> first, second;
         for (int i = 0; i < 5; ++i) {
             auto b = button(kTools[i].name, nullptr, [this, i] { tool(i); });
-            if (i == tool_) b->setBackgroundColor(kOn);
+            if (i == tool_) b->setBackgroundColor(ThemeRole::AccentFill);
             (i < 3 ? first : second).push_back(b);
         }
         second.push_back(button("Crop…", nullptr, [this] { panel(2); crop(true); }));
         side_->addChild(row(first));
         side_->addChild(row(second));
-        side_->addChild(text(tool_ < 0 ? "" : kTools[tool_].how, 12, kDim));
+        side_->addChild(text(tool_ < 0 ? "" : kTools[tool_].how, textSize(TextRole::Body), kDim));
         if (tool_ >= 0 && kTools[tool_].kind != Kind::Blur) {
             auto inks = std::make_shared<FlexRow>();
             inks->setGap(6);
@@ -739,13 +742,14 @@ void App::fillPanel() {
             for (size_t i = 0; i < std::size(kInks); ++i) {
                 const uint32_t c = kInks[i];
                 auto dot = std::make_shared<ContainerWidget>(20.0f, 20.0f);
-                dot->setBorderRadius(10);
+                dot->setBorderRadius(radius::pill(20.0f));
                 dot->setBackgroundColor(Color{static_cast<float>(c >> 16) / 255, static_cast<float>(c >> 8 & 255) / 255, static_cast<float>(c & 255) / 255, 1});
                 auto b = std::make_shared<ButtonWidget>(dot, [this, i] { colour_ = i; tool(tool_); });
                 b->setFixedSize(28, 28);
                 b->setPadding(4);
-                b->setBorderRadius(14);
-                b->setBackgroundColor(i == colour_ ? Color{1, 1, 1, 0.75f} : Color{0, 0, 0, 0});
+                b->setBorderRadius(radius::pill(28.0f));
+                if (i == colour_) b->setBackgroundColor(ThemeRole::Text);   // (a ring round the one chosen)
+                else b->setBackgroundColor(kTransparent);
                 b->setAccessibilityLabel(i == colour_ ? fbx::xkit::trf("{0}, chosen", {fbx::xkit::tr(kInkNames[i])}) : fbx::xkit::tr(kInkNames[i]));
                 inks->addChild(b);
             }
@@ -756,16 +760,16 @@ void App::fillPanel() {
         side_->addChild(row({undo_, redo_}));
         side_->addChild(std::make_shared<DividerWidget>());
         side_->addChild(row({button("Copy", "Copy the picture", [this] { copy(); }), button("Save a Copy…", nullptr, [this] { saveCopy(); })}));
-        side_->addChild(text("The picture itself stays as it is.", 12, kDim));
+        side_->addChild(text("The picture itself stays as it is.", textSize(TextRole::Body), kDim));
         return;
     }
-    side_->addChild(text("Edit", 15, kBright));
+    side_->addChild(text("Edit", textSize(TextRole::Subtitle), kBright));
     side_->addChild(row({button(ICON_ROTATE_LEFT, "Turn to the left", [this] { add({Kind::TurnLeft}); }), button(ICON_ROTATE_RIGHT, "Turn to the right", [this] { add({Kind::TurnRight}); })}));
     side_->addChild(row({button((fbx::xkit::tr("Flip") + " " ICON_FLIP_ACROSS).c_str(), "Flip left and right", [this] { add({Kind::FlipAcross}); }), button((fbx::xkit::tr("Flip") + " " ICON_FLIP_OVER).c_str(), "Flip upside down", [this] { add({Kind::FlipDown}); })}));
     side_->addChild(row({button("Crop…", nullptr, [this] { crop(true); }), button("Resize…", nullptr, [this] { askSize(); })}));
     static constexpr const char* kNames[] = {"Brightness", "Contrast", "Colour", "Warmth"};
     for (size_t i = 0; i < 4; ++i) {
-        auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{text(kNames[i], 12, kDim), sliders_[i]});
+        auto c = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{text(kNames[i], textSize(TextRole::Body), kDim), sliders_[i]});
         c->setGap(4);
         c->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
         side_->addChild(c);
@@ -775,7 +779,7 @@ void App::fillPanel() {
     side_->addChild(std::make_shared<DividerWidget>());
     side_->addChild(button("Save a Copy…", nullptr, [this] { saveCopy(); }));
     side_->addChild(replace_);
-    if (frames_.size() > 1) side_->addChild(text("Edits are of the picture shown;\nthe copy doesn't move.", 12, kDim));
+    if (frames_.size() > 1) side_->addChild(text("Edits are of the picture shown;\nthe copy doesn't move.", textSize(TextRole::Body), kDim));
 }
 
 void App::tell() {
@@ -791,7 +795,7 @@ void App::tell() {
     redo_->setDisabled(!edits_.canRedo());
     replace_->setDisabled(!fd_ || edits_.now().none() || picture::formatOf(path_) == picture::Format::None || writing_ || frames_.size() > 1);
     middle_->setText(any || loading_ ? "" : path_.empty() ? fbx::xkit::tr("Open a picture, or drop one here") : fbx::xkit::trf("Can't show {0}: {1}", {nameOf(path_), fbx::xkit::tr(error_)}));
-    middle_->setColor(path_.empty() ? kDim : Color{0.95f, 0.60f, 0.55f, 1.0f});
+    middle_->setColor(path_.empty() ? kOnPicture : kWrongOnPicture);
     // Nothing is known of the folder the open one is in: say how it could be.
     middle_box_->setVisibility(!any && !loading_);
     folder_button_->setText(fbx::xkit::tr(folder_ ? "Change Folder…" : "See the Folder…"));
@@ -898,7 +902,7 @@ void App::frame() {
 }
 
 std::shared_ptr<Widget> App::build() {
-    const auto text = [](const std::string& s, float size, Color c) { auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size); t->setColor(c); return t; };
+    const auto text = [](const std::string& s, float size, ThemeRole c) { auto t = std::make_shared<TextWidget>(fbx::xkit::tr(s), size); t->setColor(c); return t; };
     const auto button = [](const char* label, const char* name, std::function<void()> press) {
         auto b = std::make_shared<ButtonWidget>(fbx::xkit::tr(label), std::move(press));
         b->setPadding(8);
@@ -915,8 +919,8 @@ std::shared_ptr<Widget> App::build() {
     strip_->setStackAnchor(StackAnchor::BottomLeft);
     strip_->on_pressed = [this](size_t i) { slideshow(false); if (i != at_ || frames_.empty()) leave([this, i] { openHere(i); }); };
 
-    title_ = text("No picture", 13, kBright);
-    count_ = text("", 12, kDim);
+    title_ = text("No picture", textSize(TextRole::Body), kBright);
+    count_ = text("", textSize(TextRole::Body), kDim);
     title_box_ = std::make_shared<FlexRow>();
     title_box_->setGap(10);
     title_box_->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -973,14 +977,16 @@ std::shared_ptr<Widget> App::build() {
     body_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     body_->setBackgroundColor(Color{0.07f, 0.07f, 0.08f, 1.0f});
 
-    middle_ = text("Open a picture, or drop one here", 14, kDim);
+    middle_ = std::make_shared<TextWidget>(fbx::xkit::tr("Open a picture, or drop one here"), textSize(TextRole::Subtitle));
+    middle_->setColor(kOnPicture);
     middle_box_ = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{middle_});
     middle_box_->setMainAxisAlignment(MainAxisAlignment::Center);
     middle_box_->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    note_ = text("", 14, Color{1, 1, 1, 1});
+    note_ = std::make_shared<TextWidget>("", textSize(TextRole::Body));
+    note_->setColor(Color{1, 1, 1, 1});
     note_box_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{note_});
     note_box_->setPadding(10);
-    note_box_->setBorderRadius(8);
+    note_box_->setBorderRadius(radius::control);
     note_box_->setBackgroundColor(Color{0, 0, 0, 0.75f});
     note_box_->setKeepColors(true);
     note_box_->setVisibility(false);
