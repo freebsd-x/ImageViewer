@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "x2d/painter.h"
+
 namespace picture {
 
 namespace {
@@ -71,42 +73,39 @@ std::vector<Share> shares(uint32_t from, uint32_t to) {
     return out;
 }
 
-// Lines with round ends, as wide as `thick`. (All of them first, then the colour once:
-// where they cross it's no stronger.)
+// Lines with round ends and corners, as wide as `thick`, drawn with the SDK's canvas
+// (x2d/painter.h). All of them as one shape: where they cross it's no stronger.
 void drawLines(Image& to, const std::vector<std::vector<Step::Point>>& lines, double thick, uint32_t colour) {
+    using fbx::x2d::Painter, fbx::x2d::Path;
     const double r = std::max(0.7, thick / 2);
     double l = 1e9, t = 1e9, rr = -1e9, b = -1e9;
     for (const auto& line : lines) for (const auto& p : line) { l = std::min(l, p.x); t = std::min(t, p.y); rr = std::max(rr, p.x); b = std::max(b, p.y); }
     const auto clampTo = [](double v, uint32_t most) { return static_cast<int>(std::clamp(v, 0.0, static_cast<double>(most))); };
     const int x0 = clampTo(l - r - 1, to.w), y0 = clampTo(t - r - 1, to.h), x1 = clampTo(rr + r + 2, to.w), y1 = clampTo(b + r + 2, to.h);
     if (x1 <= x0 || y1 <= y0) return;
-    const int wide = x1 - x0;
-    std::vector<uint8_t> cover(static_cast<size_t>(wide) * static_cast<size_t>(y1 - y0));
-    const auto segment = [&](Step::Point p, Step::Point q) {
-        const double dx = q.x - p.x, dy = q.y - p.y, len2 = dx * dx + dy * dy;
-        const int ya = std::max(y0, static_cast<int>(std::floor(std::min(p.y, q.y) - r - 1))), yb = std::min(y1, static_cast<int>(std::ceil(std::max(p.y, q.y) + r + 2)));
-        const int xa = std::max(x0, static_cast<int>(std::floor(std::min(p.x, q.x) - r - 1))), xb = std::min(x1, static_cast<int>(std::ceil(std::max(p.x, q.x) + r + 2)));
-        for (int y = ya; y < yb; ++y) {
-            uint8_t* row = &cover[static_cast<size_t>(y - y0) * static_cast<size_t>(wide)];
-            for (int x = xa; x < xb; ++x) {
-                const double px = x + 0.5 - p.x, py = y + 0.5 - p.y, k = len2 > 0 ? std::clamp((px * dx + py * dy) / len2, 0.0, 1.0) : 0.0;
-                const double in = r + 0.5 - std::hypot(px - k * dx, py - k * dy);
-                if (in <= 0) continue;
-                uint8_t& c = row[x - x0];
-                c = std::max(c, static_cast<uint8_t>(std::min(1.0, in) * 255));
-            }
-        }
-    };
+    // Only the part of the picture they reach is drawn, on a canvas of its own.
+    const int wide = x1 - x0, high = y1 - y0;
+    fbx::raster::Canvas canvas(static_cast<uint32_t>(wide), static_cast<uint32_t>(high));
+    Painter painter(canvas);
+    painter.translate(static_cast<float>(-x0), static_cast<float>(-y0));
+    Path path;
     for (const auto& line : lines) {
-        if (line.size() == 1) segment(line[0], line[0]);
-        for (size_t i = 1; i < line.size(); ++i) segment(line[i - 1], line[i]);
+        if (line.empty()) continue;
+        path.moveTo(static_cast<float>(line[0].x), static_cast<float>(line[0].y));
+        // (One point: a dot, which a line of no length with round ends is.)
+        if (line.size() == 1) path.lineTo(static_cast<float>(line[0].x) + 0.01f, static_cast<float>(line[0].y));
+        for (size_t i = 1; i < line.size(); ++i) path.lineTo(static_cast<float>(line[i].x), static_cast<float>(line[i].y));
     }
+    painter.stroke(path, fbx::raster::Color{255, 255, 255, 255},
+                   {.width = static_cast<float>(2 * r), .cap = fbx::x2d::Cap::Round, .join = fbx::x2d::Join::Round});
+    // How much of each pixel they cover is its alpha there; the colour goes on once.
+    const fbx::raster::Raster cover = canvas.readRect(0, 0, wide, high);
     const int rgb[] = {static_cast<int>(colour >> 16 & 255), static_cast<int>(colour >> 8 & 255), static_cast<int>(colour & 255)};
     for (int y = y0; y < y1; ++y) {
         uint8_t* out = &to.rgba[(static_cast<size_t>(y) * to.w + static_cast<size_t>(x0)) * 4];
-        const uint8_t* row = &cover[static_cast<size_t>(y - y0) * static_cast<size_t>(wide)];
+        const uint8_t* row = &cover.rgba[static_cast<size_t>(y - y0) * static_cast<size_t>(wide) * 4];
         for (int x = 0; x < wide; ++x, out += 4) {
-            const int a = row[x];
+            const int a = row[x * 4 + 3];
             if (!a) continue;
             for (int c = 0; c < 3; ++c) out[c] = static_cast<uint8_t>((rgb[c] * a + out[c] * (255 - a) + 127) / 255);
             out[3] = static_cast<uint8_t>(a + out[3] * (255 - a) / 255);
