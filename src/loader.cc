@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <system_error>
 
 namespace picture {
 
@@ -20,7 +21,8 @@ Loader::~Loader() {
 }
 
 void Loader::start() {
-    if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+    // (Where the system can't make a thread just now, the next picture asked for tries again.)
+    if (!thread_.joinable()) try { thread_ = std::thread([this] { run(); }); } catch (const std::system_error&) {}
     wake_.notify_all();
 }
 
