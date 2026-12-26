@@ -596,9 +596,22 @@ void App::replace() {
     if (!fd_ || !*fd_ || !file_ || writing_ || view_->cropping() || edits_.now().none()) return;
     const picture::Format as = picture::formatOf(path_);
     if (as == picture::Format::None) return;
+    // Another program put a new file in its place, or it was deleted: `fd_` is the old one,
+    // which nobody can open any more, and what's written there would be lost.
+    const auto gone = [this] {
+        struct stat st{};
+        if (::fstat(fd_->get(), &st) != 0 || st.st_nlink != 0) return false;
+        Dialog::show(fbx::xkit::trf("{0} was replaced or deleted", {nameOf(path_)}), "The picture you opened isn't there any more. Save a Copy keeps your changes.", {
+            {"Cancel", nullptr},
+            {"Save a Copy…", [this] { saveCopy(); }, true},
+        });
+        return true;
+    };
+    if (gone()) return;
     Dialog::show(fbx::xkit::trf("Replace {0}?", {nameOf(path_)}), "The picture as it was can't be got back. Save a Copy keeps both.", {
         {"Cancel", nullptr},
-        {"Replace", [this, as] {
+        {"Replace", [this, as, gone] {
+            if (gone()) return;
             UniqueFd mine(::fcntl(fd_->get(), F_DUPFD_CLOEXEC, 0));
             if (!mine) return note("Couldn't replace it");
             write(std::move(mine), path_, as, true, nullptr);
