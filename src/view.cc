@@ -143,7 +143,7 @@ public:
         const auto& f = v->frame_;
         const float px = o.x_ + p.x, py = o.y_ + p.y;
         const float fx = px + static_cast<float>(f.x) * p.w, fy = py + static_cast<float>(f.y) * p.h, fw = static_cast<float>(f.w) * p.w, fh = static_cast<float>(f.h) * p.h;
-        const Color dark{0, 0, 0, 0.6f}, line{1, 1, 1, 0.45f}, bright{1, 1, 1, 1};
+        const Color dark = fbx::xkit::media::scrim, line = fbx::xkit::withAlpha(fbx::xkit::media::onMedia, 0.45f), bright = fbx::xkit::media::onMedia;
         rect(dl, px, py, p.w, fy - py, dark);
         rect(dl, px, fy + fh, p.w, py + p.h - fy - fh, dark);
         rect(dl, px, fy, fx - px, fh, dark);
@@ -418,7 +418,7 @@ public:
         if (!s) return;
         const Color accent = ThemeManager::getInstance().getCurrentTheme().accent;
         ClipScope clip(dl, {o.x_, o.y_, size_.width_, size_.height_});
-        rect(dl, o.x_, o.y_, size_.width_, size_.height_, {0.10f, 0.10f, 0.11f, 0.95f});
+        rect(dl, o.x_, o.y_, size_.width_, size_.height_, fbx::xkit::withAlpha(fbx::xkit::media::bar, 0.95f));
         float x = o.x_ + s->first(size_.width_);
         for (size_t i = 0; i < s->all_.size(); ++i, x += Strip::kCell) {
             if (x + Strip::kCell < o.x_ || x > o.x_ + size_.width_) continue;

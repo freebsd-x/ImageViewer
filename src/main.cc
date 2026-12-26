@@ -56,7 +56,7 @@ namespace {
 constexpr float kBarH = 44, kPanelW = 264;
 constexpr ThemeRole kBar = ThemeRole::Surface, kPanel = ThemeRole::Surface, kDim = ThemeRole::TextSecondary, kBright = ThemeRole::Text;
 // Where the picture is stays dark in either theme, as photos are best seen; so do the words on it.
-constexpr Color kOnPicture{0.7f, 0.7f, 0.7f, 1.0f}, kWrongOnPicture{0.95f, 0.60f, 0.55f, 1.0f};
+constexpr Color kOnPicture = fbx::xkit::media::onMediaDim, kWrongOnPicture{0.95f, 0.60f, 0.55f, 1.0f};
 
 struct Tool { Kind kind; const char* name; const char* how; };
 constexpr Tool kTools[] = {{Kind::Arrow, "Arrow", "Drag to where it points."}, {Kind::Box, "Box", "Drag from corner to corner."}, {Kind::Pen, "Pen", "Draw."},
@@ -975,7 +975,7 @@ std::shared_ptr<Widget> App::build() {
     side_scroll_->setBackgroundColor(kPanel);
     body_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{view_});
     body_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    body_->setBackgroundColor(Color{0.07f, 0.07f, 0.08f, 1.0f});
+    body_->setBackgroundColor(fbx::xkit::media::stage);
 
     middle_ = std::make_shared<TextWidget>(fbx::xkit::tr("Open a picture, or drop one here"), textSize(TextRole::Subtitle));
     middle_->setColor(kOnPicture);
@@ -983,11 +983,11 @@ std::shared_ptr<Widget> App::build() {
     middle_box_->setMainAxisAlignment(MainAxisAlignment::Center);
     middle_box_->setCrossAxisAlignment(CrossAxisAlignment::Center);
     note_ = std::make_shared<TextWidget>("", textSize(TextRole::Body));
-    note_->setColor(Color{1, 1, 1, 1});
+    note_->setColor(fbx::xkit::media::onMedia);
     note_box_ = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{note_});
     note_box_->setPadding(10);
     note_box_->setBorderRadius(radius::control);
-    note_box_->setBackgroundColor(Color{0, 0, 0, 0.75f});
+    note_box_->setBackgroundColor(fbx::xkit::media::scrim);
     note_box_->setKeepColors(true);
     note_box_->setVisibility(false);
     note_box_->setStackAnchor(StackAnchor::TopRight);
