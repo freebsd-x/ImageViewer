@@ -395,6 +395,7 @@ void App::look(int which, float to) {
 void App::crop(bool on) {
     if (on == view_->cropping() || (on && (frames_.empty() || loading_))) return;
     if (on) tool(-1);
+    if (on) XApplication::requestFocus(nullptr);    // (from Crop…, which goes: Enter crops, unless Tab goes to Cancel)
     view_->crop(on);
     fillPanel();
     tell();
@@ -471,6 +472,7 @@ void App::askWords(picture::Step s) {
     o.content = column;
     o.centered = true;
     o.modal = true;
+    o.escapes = true;
     *id = OverlayManager::instance().show(std::move(o));
     XApplication::post([in] { if (const auto f = in.lock()) (void)XApplication::focusWidget(f); });
 }
@@ -566,6 +568,7 @@ void App::askSize() {
     o.content = column;
     o.centered = true;
     o.modal = true;
+    o.escapes = true;
     *id = OverlayManager::instance().show(std::move(o));
 }
 
@@ -834,7 +837,7 @@ bool App::key(const InputMessage& m) {
         }
     }
     if (view_->cropping()) {
-        if (k == 28) { applyCrop(); return true; }                             // Enter
+        if (k == 28 && role != "Button") { applyCrop(); return true; }         // Enter (on Cancel, it's Cancel's)
         if (k == 1) { crop(false); return true; }                              // Esc
         return false;
     }
