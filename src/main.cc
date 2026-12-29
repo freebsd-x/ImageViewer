@@ -657,7 +657,7 @@ void App::write(UniqueFd fd, const std::string& path, picture::Format as, bool s
             return tell();
         }
         edits_.saved();
-        note(same_file ? "Saved" : "Saved as " + nameOf(path));
+        note(same_file ? fbx::xkit::tr("Saved") : fbx::xkit::trf("Saved as {0}", {nameOf(path)}));
         if (then) return then();
         if (same_file && path == path_) {           // the file is another one now: from here on that's the original
             auto fresh = std::make_shared<UniqueFd>(::fcntl(to->get(), F_DUPFD_CLOEXEC, 0));
