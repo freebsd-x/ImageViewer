@@ -14,6 +14,7 @@
 #include "shared/icons.h"
 
 #include "shared/protocol.h"
+#include "xrender/font_manager.h"
 #include "xkit/app_settings.h"
 #include "xkit/application.h"
 #include "xkit/translator.h"
@@ -134,6 +135,7 @@ private:
     void panel(int which);                          // 0 none, 1 what it is, 2 changing it, 3 marking it
     void fillPanel();
     void tell();
+    void fillTitle();
     bool key(const InputMessage& m);
     void frame();
     void note(const std::string& text) { note_->setText(fbx::xkit::tr(text)); note_until_ = Clock::now() + std::chrono::seconds(4); XApplication::requestFrame(); XApplication::wakeIn(4100); }
@@ -172,7 +174,7 @@ private:
     int panel_shown_ = 0;
     bool strip_on_ = true, slides_ = false;
     Clock::time_point next_slide_{}, note_until_{}, moved_{};
-    float mouse_x_ = -1, mouse_y_ = -1;
+    float mouse_x_ = -1, mouse_y_ = -1, titled_for_ = 0;
 
     std::shared_ptr<picture::View> view_;
     std::shared_ptr<picture::Strip> strip_;
@@ -798,10 +800,34 @@ void App::fillPanel() {
     if (frames_.size() > 1) side_->addChild(text("Edits are of the picture shown;\nthe copy doesn't move.", textSize(TextRole::Body), kDim));
 }
 
+// The name, with its middle left out where it would push what's after it out of the window.
+void App::fillTitle() {
+    int w = 0, h = 0;
+    XApplication::windowSize(w, h);
+    const auto whole = [this](const std::string& name) { return edits_.unsaved() ? fbx::xkit::trf("{0} — edited", {name}) : name; };
+    std::string shown = path_.empty() ? fbx::xkit::tr("No picture") : whole(nameOf(path_));
+    title_->setAccessibilityLabel(shown);
+    // (What else is in the bar, when the name is: the buttons on both sides, and the count.)
+    const float room = std::max(80.0f, static_cast<float>(w) - 860.0f * textScale());
+    const auto fits = [&](const std::string& s) { return fbx::xrender::FontManager::measureText(s, textSize(TextRole::Body) * textScale()) <= room; };
+    if (!path_.empty() && !fits(shown)) {
+        const std::string name = nameOf(path_);
+        std::vector<size_t> at;                     // where its letters start
+        for (size_t i = 0; i <= name.size(); ++i) if (i == name.size() || (static_cast<unsigned char>(name[i]) & 0xC0) != 0x80) at.push_back(i);
+        const size_t letters = at.size() - 1;
+        for (size_t keep = letters - 1;; --keep) {
+            const size_t tail = std::min<size_t>(10, keep / 2);
+            shown = whole(name.substr(0, at[keep - tail]) + "…" + name.substr(at[letters - tail]));
+            if (keep <= 4 || fits(shown)) break;
+        }
+    }
+    title_->setText(shown);
+}
+
 void App::tell() {
     const bool any = !frames_.empty();
     const size_t n = names_.size();
-    title_->setText(path_.empty() ? fbx::xkit::tr("No picture") : edits_.unsaved() ? fbx::xkit::trf("{0} — edited", {nameOf(path_)}) : nameOf(path_));
+    fillTitle();
     count_->setText(n > 0 && at_ < n && names_[at_] == nameOf(path_) ? std::format("{} / {}", at_ + 1, n) : "");
     percent_->setText(any ? std::format("{}%", view_->percent()) : "—");
     prev_->setDisabled(n < 2);
@@ -909,6 +935,7 @@ void App::frame() {
     full_->setText(fbx::xkit::tr(full ? "Leave" : "Full Screen"));
     edit_->setText(fbx::xkit::tr(panel_shown_ == 2 ? "Done" : "Edit"));
     mark_->setText(fbx::xkit::tr(panel_shown_ == 3 ? "Done" : "Mark Up"));
+    if (width != titled_for_) { titled_for_ = width; fillTitle(); }
     if (const bool room = w >= 1080; room == title_box_->children().empty()) {
         if (room) { title_box_->addChild(title_); title_box_->addChild(count_); } else title_box_->clearChildren();
     }
