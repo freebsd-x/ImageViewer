@@ -13,6 +13,6 @@
     "image/gif",
     "image/webp",
     "image/svg+xml",
-    "image/bmp"
+    "image/bmp", "image/tiff", "image/avif"
   ]
 }
