@@ -276,6 +276,10 @@ void App::step(int by) {
 
 void App::slideshow(bool on) {
     on = on && names_.size() > 1;
+    // Changes are asked about once, before it goes on without them.
+    if (on && edits_.unsaved()) return leave([this] { show(false); slideshow(true); });
+    // The screen stays on meanwhile, as for a film.
+    if (on != slides_ && bus_) bus_->Call("com.freebsdx.Idle", static_cast<uint32_t>(on ? IdleOpcode::Hold : IdleOpcode::Release), {}, nullptr);
     slides_ = on;
     next_slide_ = Clock::now() + std::chrono::seconds(4);
     slides_button_->setText(fbx::xkit::tr(on ? "Stop" : "Slideshow"));
@@ -384,6 +388,7 @@ void App::add(picture::Step s) {
 
 void App::look(int which, float to) {
     if (frames_.empty() || loading_) return;
+    slideshow(false);
     if (std::abs(to) < 0.04f) to = 0;               // (its middle is easy to find again)
     picture::Look l = edits_.now().look;
     (which == 0 ? l.brightness : which == 1 ? l.contrast : which == 2 ? l.colour : l.warmth) = to;
@@ -521,7 +526,7 @@ void App::askSize() {
         f->setPadding(8);
         f->setBorderRadius(radius::control);
         f->setBackgroundColor(ThemeRole::Background);
-        f->setAccessibilityLabel(name);
+        f->setAccessibilityLabel(fbx::xkit::tr(name));
         return f;
     };
     auto w = field(now.w, "Width"), h = field(now.h, "Height");
@@ -577,7 +582,7 @@ void App::askSize() {
 // ── Saving ──────────────────────────────────────────────────────────────────────
 
 void App::saveCopy(std::function<void()> then) {
-    if (!bus_ || !file_ || frames_.empty() || writing_ || view_->cropping()) return;
+    if (!bus_ || !file_ || frames_.empty() || loading_ || writing_ || view_->cropping()) return;
     // The same kind of file, if one can be made; its name, and that it's another.
     const std::string name = nameOf(path_);
     const size_t dot = name.rfind('.');
@@ -687,6 +692,7 @@ void App::print() {
 
 void App::panel(int which) {
     if (view_->cropping()) crop(false);
+    if (which > 1) slideshow(false);                // (the one to change stays)
     panel_shown_ = which;
     tool(which == 3 ? std::max(0, tool_) : -1);
     fillPanel();
@@ -907,8 +913,12 @@ void App::frame() {
         wake(next_frame_);
     }
     if (slides_ && !loading_) {
-        if (now >= next_slide_) { next_slide_ = now + std::chrono::seconds(4); step(1); }
-        wake(next_slide_);
+        if (now >= next_slide_) {
+            next_slide_ = now + std::chrono::seconds(4);
+            if (edits_.unsaved()) slideshow(false);     // (asked by step(): not again every four seconds)
+            step(1);
+        }
+        if (slides_) wake(next_slide_);
     }
     note_box_->setVisibility(!note_->text().empty() && now < note_until_);
 
