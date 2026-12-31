@@ -3,6 +3,7 @@
 
 #include "../src/details.h"
 #include "../src/edit.h"
+#include "../src/kept_edits.h"
 #include "../src/save.h"
 #include "../src/words.h"
 
@@ -318,4 +319,49 @@ TEST(Marks, Words) {
     const Image a = apply(plain(800, 400, 255, 255, 255), {800, 400}, {s});
     EXPECT_EQ(rgb(a, 100, 100), (std::array<int, 3>{255, 255, 255}));
     EXPECT_NE(a.rgba, plain(800, 400, 255, 255, 255).rgba);
+}
+
+TEST(KeptEdits, ReadBackAsTheyWere) {
+    Edits e;
+    e.look = {0.25f, -0.5f, 0, 1};
+    e.steps.push_back({Kind::TurnRight});
+    e.steps.push_back({.kind = Kind::Crop, .x = 0.1, .y = 0.2, .w = 0.5, .h = 0.8});
+    e.steps.push_back({.kind = Kind::Resize, .to_w = 640, .to_h = 480});
+    e.steps.push_back({.kind = Kind::Pen, .points = {{0.1, 0.2}, {0.3, 0.4}, {0.5, 0.5}}, .colour = 0xff8800, .thick = 0.01});
+    e.steps.push_back({.kind = Kind::Text, .x = 0.3, .y = 0.3, .text = std::make_shared<const Image>(numbered(7, 5))});
+    const auto back = readEdits(written(e));
+    ASSERT_TRUE(back.has_value());
+    EXPECT_EQ(back->look, e.look);
+    ASSERT_EQ(back->steps.size(), e.steps.size());
+    for (size_t i = 0; i + 1 < e.steps.size(); ++i) EXPECT_EQ(back->steps[i], e.steps[i]) << i;
+    ASSERT_TRUE(back->steps.back().text);
+    EXPECT_EQ(back->steps.back().text->rgba, e.steps.back().text->rgba);
+    EXPECT_EQ(back->steps.back().text->w, 7u);
+    History h;
+    h.bringBack(*back);
+    EXPECT_TRUE(h.unsaved());
+    EXPECT_TRUE(h.canUndo());
+    h.undo();
+    EXPECT_TRUE(h.now().none());
+}
+
+TEST(KeptEdits, CutShortOrWrongIsRefused) {
+    Edits e;
+    e.steps.push_back({.kind = Kind::Pen, .points = {{0.1, 0.2}, {0.3, 0.4}}});
+    e.steps.push_back({.kind = Kind::Text, .text = std::make_shared<const Image>(numbered(4, 4))});
+    const std::string whole = written(e);
+    for (size_t n = 0; n < whole.size(); ++n) EXPECT_FALSE(readEdits(std::string_view(whole).substr(0, n)).has_value()) << n;
+    EXPECT_FALSE(readEdits(whole + "x").has_value());
+    // Each byte wrong in turn: refused or read, never past the end (the sanitizers would say).
+    for (size_t n = 0; n < whole.size(); ++n) {
+        std::string bad = whole;
+        bad[n] = static_cast<char>(0xff);
+        (void)readEdits(bad);
+    }
+    const auto refused = [](Step s) { Edits w; w.steps.push_back(std::move(s)); return !readEdits(written(w)).has_value(); };
+    EXPECT_TRUE(refused({.kind = Kind::Crop, .x = 0.8, .w = 0.5}));
+    EXPECT_TRUE(refused({.kind = Kind::Crop, .x = std::nan("")}));
+    EXPECT_TRUE(refused({.kind = Kind::Resize}));
+    EXPECT_TRUE(refused({.kind = Kind::Resize, .to_w = 4000000000u, .to_h = 1}));
+    EXPECT_TRUE(refused({.kind = Kind::Text}));
 }

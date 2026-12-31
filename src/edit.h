@@ -72,6 +72,8 @@ public:
     void undo() noexcept { if (canUndo()) --at_; }
     void redo() noexcept { if (canRedo()) ++at_; }
     void startOver() { if (!now().none()) push({}); }
+    // Those brought back: undone, the picture is as its file has it.
+    void bringBack(Edits e) { clear(); if (!e.none()) push(std::move(e)); }
     void clear() { all_ = {Edits{}}; at_ = saved_ = 0; }
     // Changes there are that no file has.
     [[nodiscard]] bool unsaved() const noexcept { return saved_ >= all_.size() ? !now().none() : now() != all_[saved_]; }

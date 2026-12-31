@@ -7,6 +7,7 @@
 
 #include "details.h"
 #include "edit.h"
+#include "kept_edits.h"
 #include "loader.h"
 #include "save.h"
 #include "view.h"
@@ -22,6 +23,7 @@
 #include "xkit/dialog.h"
 #include "xkit/file_dialog.h"
 #include "xkit/folder_walk.h"
+#include "xkit/kept_aside.h"
 #include "xkit/media_file.h"
 #include "xkit/media_folder.h"
 #include "xkit/natural_order.h"
@@ -155,6 +157,15 @@ private:
     bool loading_ = false, writing_ = false;
 
     picture::History edits_;
+    // Those that aren't saved are kept aside, for the next time the picture is opened if
+    // this window ends without asking.
+    KeptAside aside_;
+    Aside     kept_;
+    void keepAside(bool all);
+    void bringBack();
+    [[nodiscard]] std::string whichFile() const {   // the same picture, not another of its name
+        return file_ ? std::format("{} {}", file_->size(), std::hash<std::string_view>{}(*file_)) : "";
+    }
     std::vector<picture::Step> made_for_;           // the steps `made_` has
     std::shared_ptr<const picture::Image> small_, made_;   // to work on: no larger than a screen
     int sliding_ = -1;
@@ -231,6 +242,7 @@ void App::load(picture::Loader::Fd fd, const std::string& path) {
     loading_ = true;
     crop(false);
     edits_.clear();
+    aside_.drop(kept_);
     loader_.load(std::move(fd), nameOf(path), [this](picture::Loaded l) { loaded(std::move(l)); });
     tell();
 }
@@ -261,11 +273,30 @@ void App::loaded(picture::Loaded l) {
     }
     if (!frames_.empty()) next_frame_ = Clock::now() + std::chrono::milliseconds(times_[0]);
     else if (error_.empty()) error_ = "there's no picture in it";
+    bringBack();
     show(true);
     if (panel_shown_ == 3) tool(std::max(0, tool_));
     fillPanel();
     tell();
     XApplication::setTitle(fbx::xkit::tr("Image Viewer") + " — " + nameOf(path_));
+}
+
+void App::keepAside(bool all) {
+    if (!edits_.unsaved()) aside_.drop(kept_);
+    else if (file_ && (all ? kept_.due : kept_.isDue())) (void)aside_.keep(kept_, {nameOf(path_), folderOf(path_), whichFile(), picture::written(edits_.now())});
+    aside_.settle();
+}
+
+void App::bringBack() {
+    if (!file_ || frames_.empty()) return;
+    auto lost = aside_.take([this, which = whichFile()](const Unsaved& u) { return u.name == nameOf(path_) && u.place == folderOf(path_) && u.note == which; });
+    for (auto& l : lost) {
+        auto e = edits_.unsaved() ? std::nullopt : picture::readEdits(l.unsaved.text);
+        if (!e || e->none()) { aside_.drop(l.aside); continue; }
+        edits_.bringBack(std::move(*e));
+        kept_ = std::move(l.aside);
+        note("Changes that weren't saved the last time are back. Save them to keep them.");
+    }
 }
 
 void App::step(int by) {
@@ -352,6 +383,7 @@ void App::listFolder(picture::Loader::Fd dir, const std::string& folder) {
 void App::show(bool fresh) {
     XApplication::requestFrame();
     if (frames_.empty()) return view_->clear();
+    if (!fresh && edits_.unsaved()) kept_.touch(), XApplication::wakeIn(1100);
     const auto& now = edits_.now();
     const picture::Size size = picture::sizeAfter(whole_, now.steps);
     if (now.none()) view_->set(frames_[frame_], whole_, fresh);
@@ -899,6 +931,7 @@ bool App::key(const InputMessage& m) {
 }
 
 void App::frame() {
+    keepAside(false);
     const auto now = Clock::now();
     const auto wake = [&](Clock::time_point at) { XApplication::wakeIn(std::max(1.0, std::chrono::duration<double, std::milli>(at - now).count())); };
     // A moving one goes on, unless it's being changed.
@@ -1054,6 +1087,13 @@ std::shared_ptr<Widget> App::build() {
 void App::start(XBusClient& bus, const std::string& first, bool to_mark) {
     bus_ = &bus;
     XApplication::setTitle(fbx::xkit::tr("Image Viewer"));
+    (void)aside_.open("com.freebsdx.imageviewer");
+    XApplication::setOnEnding([this] { keepAside(true); });
+    if (first.empty()) {
+        std::string which;                          // (looked at, and left there)
+        (void)aside_.take([&](const Unsaved& u) { which = u.name; return false; });
+        if (!which.empty()) note(fbx::xkit::trf("Changes to {0} weren't saved. Open it to get them back.", {which}));
+    }
     XApplication::setOnFullscreen([this](bool) { moved_ = Clock::now(); fillPanel(); XApplication::wakeIn(2600); });
     bus.OnBroadcast([this](const XBusMessage& m) {
         if (!MediaFolder::isRevoked(m)) return;
