@@ -31,6 +31,7 @@
 #include "xkit/print.h"
 #include "xkit/widget.h"
 #include "xkit/xbus_client.h"
+#include "xkit/open_files.h"
 #include "xrender/svg_engine.h"
 
 #include <algorithm>
@@ -146,6 +147,7 @@ private:
     picture::Loader loader_{[](std::function<void()> f) { XApplication::post(std::move(f)); }};
 
     // What's open
+    OpenFilesNow open_now_;
     std::string path_, error_;
     picture::Loader::Fd fd_;                        // the user's own, when they picked it: may be written to
     std::vector<std::shared_ptr<const picture::Image>> frames_;
@@ -1079,7 +1081,10 @@ std::shared_ptr<Widget> App::build() {
     note_box_->setStackAnchor(StackAnchor::TopRight);
 
     XApplication::setOnShortcut([this](const InputMessage& m) { return key(m); });
-    XApplication::setOnFrame([this] { frame(); });
+    XApplication::setOnFrame([this] {
+        open_now_.say({path_});
+        frame();
+    });
     XApplication::setOnCloseRequest([this] { leave([] { AppSettings::flush(); XApplication::closeWindow(); }); });
     return std::make_shared<StackWidget>(std::vector<std::shared_ptr<Widget>>{body_, middle_box_, strip_, note_box_, bar_});
 }
